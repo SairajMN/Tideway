@@ -667,6 +667,45 @@ export default function App() {
             </div>
           </div>
         </section>
+
+        {/* How Tideway Works, Audience & Value */}
+        <section
+          id="how-it-works"
+          aria-label="How Tideway works and who it helps"
+          className="border-t border-[#DFDDD6] bg-[#FFFFFF]"
+        >
+          <div className="mx-auto max-w-[1280px] px-6 py-14">
+            <div className="grid grid-cols-1 gap-8 sm:grid-cols-2 lg:grid-cols-4">
+              {[
+                {
+                  title: 'How it works',
+                  body: 'Select a cargo profile and maritime corridor, then enter berth delay and remaining thermal hold hours. Tideway checks vessel ETAs against your safe thermal margin and recommends staying on route, diverting to a cold hub or rail link, or holding on 440V shore power.',
+                },
+                {
+                  title: 'Who it is for',
+                  body: 'Built for cold-chain dispatchers, freight forwarders, port coordinators, and supply-chain operators managing temperature-sensitive biologics, seafood, and chilled freight.',
+                },
+                {
+                  title: 'Who can use it',
+                  body: 'Anyone can test scenarios directly in the browser with no sign-up, and teams on Fetch.ai Agentverse or ASI:One can call the same route guard via Chat Protocol.',
+                },
+                {
+                  title: 'How it helps',
+                  body: 'Flags spoilage risk before containers miss their window, shows the exact backup berth and margin preserved in 3D, and replaces guesswork with clear diversion instructions.',
+                },
+              ].map((item) => (
+                <div key={item.title} className="space-y-2">
+                  <h2 className="text-sm font-semibold tracking-tight text-[#14191E]">
+                    {item.title}
+                  </h2>
+                  <p className="text-sm leading-relaxed text-[#50575E]">
+                    {item.body}
+                  </p>
+                </div>
+              ))}
+            </div>
+          </div>
+        </section>
       </main>
 
       {/* Quiet Footer with unboxed runtime readout */}
