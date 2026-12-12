@@ -1,0 +1,6 @@
+{
+  "name": "Airport Express AI Agent - Merry Shipmas & Nebius",
+  "description": "Fetch.ai & ASI:One airport train finder specialist with Nebius Token Factory live runtime verification and model badge.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
