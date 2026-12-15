@@ -150,23 +150,49 @@ async function callChatCompletion(opts: {
   maxTokens: number;
   temperature?: number;
 }): Promise<CompletionCallResult> {
-  const start = Date.now();
-  const response = await fetch(`${opts.baseUrl}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${opts.apiKey}`,
-    },
-    body: JSON.stringify({
-      model: opts.model,
-      messages: opts.messages,
-      max_tokens: opts.maxTokens,
-      ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
-    }),
+  const payload = JSON.stringify({
+    model: opts.model,
+    messages: opts.messages,
+    max_tokens: opts.maxTokens,
+    ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
   });
-  const latencyMs = Math.max(1, Date.now() - start);
-  if (!response.ok) {
+
+  // ponytail: 1 retry on upstream 5xx covers transient provider hiccups; add backoff loop if providers flake longer
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const start = Date.now();
+    const response = await fetch(`${opts.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${opts.apiKey}`,
+      },
+      body: payload,
+    });
+    const latencyMs = Math.max(1, Date.now() - start);
+
+    if (response.ok) {
+      const data = await response.json();
+      const content = cleanModelContent(data.choices?.[0]?.message?.content);
+      const completionTokens =
+        Number(data.usage?.completion_tokens ?? data.usage?.total_tokens ?? 0) || 16;
+      const totalTokens = Number(data.usage?.total_tokens ?? completionTokens) || completionTokens;
+      const tokensPerSec = Number(((completionTokens / latencyMs) * 1000).toFixed(1));
+      return {
+        ok: true,
+        status: response.status,
+        latencyMs,
+        content,
+        completionTokens,
+        totalTokens,
+        tokensPerSec,
+      };
+    }
+
     const errText = await response.text();
+    if (response.status >= 500 && attempt === 0) {
+      await new Promise((r) => setTimeout(r, 250));
+      continue;
+    }
     return {
       ok: false,
       status: response.status,
@@ -178,20 +204,16 @@ async function callChatCompletion(opts: {
       errorText: errText.slice(0, 220),
     };
   }
-  const data = await response.json();
-  const content = cleanModelContent(data.choices?.[0]?.message?.content);
-  const completionTokens =
-    Number(data.usage?.completion_tokens ?? data.usage?.total_tokens ?? 0) || 16;
-  const totalTokens = Number(data.usage?.total_tokens ?? completionTokens) || completionTokens;
-  const tokensPerSec = Number(((completionTokens / latencyMs) * 1000).toFixed(1));
+
   return {
-    ok: true,
-    status: response.status,
-    latencyMs,
-    content,
-    completionTokens,
-    totalTokens,
-    tokensPerSec,
+    ok: false,
+    status: 500,
+    latencyMs: 1,
+    content: '',
+    completionTokens: 0,
+    totalTokens: 0,
+    tokensPerSec: 0,
+    errorText: 'Upstream 5xx after retry',
   };
 }
 
@@ -609,13 +631,24 @@ app.post('/api/asi1/test', async (req, res) => {
   }
 
   try {
-    const result = await callChatCompletion({
+    let usedModel = activeModel;
+    let result = await callChatCompletion({
       baseUrl: ASI1_BASE_URL,
       apiKey: asiKey,
-      model: activeModel,
+      model: usedModel,
       messages: [{ role: 'user', content: 'Reply with OK.' }],
       maxTokens: 48,
     });
+    if (!result.ok && result.status >= 500 && usedModel !== 'asi1') {
+      usedModel = 'asi1';
+      result = await callChatCompletion({
+        baseUrl: ASI1_BASE_URL,
+        apiKey: asiKey,
+        model: usedModel,
+        messages: [{ role: 'user', content: 'Reply with OK.' }],
+        maxTokens: 48,
+      });
+    }
     if (result.ok) {
       asi1TotalTokens += result.totalTokens;
       asi1LastLatencyMs = result.latencyMs;
@@ -626,16 +659,16 @@ app.post('/api/asi1/test', async (req, res) => {
         latencyMs: result.latencyMs,
         tokensPerSec: result.tokensPerSec,
         totalTokens: asi1TotalTokens,
-        model: activeModel,
+        model: usedModel,
         reply: result.content || 'OK',
-        message: `Connected to Fetch.ai ASI:One (${activeModel} · ${result.latencyMs} ms).`,
+        message: `Connected to Fetch.ai ASI:One (${usedModel} · ${result.latencyMs} ms).`,
       });
     }
     return res.status(result.status).json({
       success: false,
       configured: true,
       latencyMs: result.latencyMs,
-      model: activeModel,
+      model: usedModel,
       message: `ASI:One returned ${result.status}: ${result.errorText}`,
     });
   } catch (error: unknown) {

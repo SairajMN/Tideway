@@ -1,5 +1,14 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ArrowRight, RotateCcw, Thermometer } from 'lucide-react';
+import {
+  ArrowRight,
+  ChevronLeft,
+  ChevronRight,
+  Pause,
+  Play,
+  RotateCcw,
+  Thermometer,
+} from 'lucide-react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   CARGO_PROFILES,
   CORRIDORS,
@@ -7,13 +16,90 @@ import {
   evaluateColdChainRoute,
   formatHours,
 } from './utils/coldchain';
-import { PortCorridor3D } from './components/PortCorridor3D';
+import { HarborCameraPreset, PortCorridor3D } from './components/PortCorridor3D';
 import { EditorialImage } from './components/EditorialImage';
 import { RuntimeTelemetry, TechnicalDrawer } from './components/TechnicalDrawer';
 
 const QUAY_IMG = '/src/assets/images/maritime_port_terminal_1797068422013.jpg';
 const VAULT_IMG = '/src/assets/images/cold_storage_interior_1797068422231.jpg';
 const DECK_IMG = '/src/assets/images/coastal_vessel_deck_1797068423935.jpg';
+
+interface GuideStep {
+  number: string;
+  phase: string;
+  title: string;
+  summary: string;
+  detail: string;
+  actionLabel?: string;
+  actionType?: 'focus_form' | 'simulate_delay' | 'view_map' | 'view_follow' | 'open_drawer';
+}
+
+const GUIDE_STEPS: readonly GuideStep[] = [
+  {
+    number: '01',
+    phase: 'Intro',
+    title: 'What Tideway does',
+    summary:
+      'Tideway is a cold-chain route guard for refrigerated sea freight. It checks whether a port berth delay will exhaust a container’s cooling hold before arrival.',
+    detail:
+      'Built for cold-chain dispatchers, freight forwarders, port coordinators, and automated logistics agents protecting temperature-sensitive biologics, seafood, florals, and dairy.',
+  },
+  {
+    number: '02',
+    phase: 'How to use · 1',
+    title: 'Pick your cargo and sea corridor',
+    summary:
+      'Use the first two dropdowns in the form above to choose your cargo type and shipping corridor across six European, Nordic, Asian, and Americas routes.',
+    detail:
+      'Each cargo profile applies its own temperature band and minimum safe thermal buffer (for example, 2 – 8 °C and a 4h buffer for mRNA Biologics).',
+    actionLabel: 'Jump to shipment form',
+    actionType: 'focus_form',
+  },
+  {
+    number: '03',
+    phase: 'How to use · 2',
+    title: 'Enter port delay and thermal hold',
+    summary:
+      'Type the expected berth congestion delay (hours) and remaining container cooling hold (hours), or click Simulate 9h delay in the top bar.',
+    detail:
+      'Tideway immediately compares those hours against transit times for the primary vessel, backup cold vault, express reefer rail, and alternate feeder.',
+    actionLabel: 'Try 9h delay simulation',
+    actionType: 'simulate_delay',
+  },
+  {
+    number: '04',
+    phase: 'How to use · 3',
+    title: 'Watch the mid-sea turn & port queue',
+    summary:
+      'Switch between Sea Map, Follow Ship, Dest Queue, Cold Hub, and 440V Quay in the 3D dock to see vessels docked and queued outside the congested destination port.',
+    detail:
+      'Your tracked reefer ship sails in from open sea and turns mid-voyage at the decision buoy toward the Cold Hub & Express Rail whenever berth backlog threatens cargo safety.',
+    actionLabel: 'Follow ship in 3D',
+    actionType: 'view_follow',
+  },
+  {
+    number: '05',
+    phase: 'How this helps',
+    title: 'Spot overruns early and preserve margin',
+    summary:
+      'Instead of guessing during port backlogs, you see the exact thermal margin or overrun (such as 30m past hold limit) paired with the fastest safe diversion.',
+    detail:
+      'If every sea and rail backup exceeds the remaining cooling window, Tideway switches to 440V shore-power containment at the origin quay.',
+    actionLabel: 'Open full corridor map',
+    actionType: 'view_map',
+  },
+  {
+    number: '06',
+    phase: 'Dispatch & Sync',
+    title: 'Execute diversion or call via ASI:One',
+    summary:
+      'Click Divert on the backup decision card to lock in the cold hub or rail handoff, or query Tideway remotely from Fetch.ai Agentverse and ASI:One.',
+    detail:
+      'Every browser evaluation and /api/asi1/chat AgentChatProtocol call shares the same deterministic thermal calculations and Nebius dispatch notes.',
+    actionLabel: 'Inspect API & Agent adapter',
+    actionType: 'open_drawer',
+  },
+];
 
 export default function App() {
   const [cargoId, setCargoId] = useState<string>(CARGO_PROFILES[0].id);
@@ -33,6 +119,10 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [dispatchNote, setDispatchNote] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [activeStepIndex, setActiveStepIndex] = useState(0);
+  const prefersReducedMotion = useReducedMotion();
+  const [tourAutoPlay, setTourAutoPlay] = useState(true);
+  const [requestedPreset, setRequestedPreset] = useState<HarborCameraPreset | null>(null);
 
   const [telemetry, setTelemetry] = useState<RuntimeTelemetry>({
     mode: 'deterministic_local',
@@ -86,6 +176,33 @@ export default function App() {
   useEffect(() => {
     syncWithServer(appliedQuery);
   }, []);
+
+  useEffect(() => {
+    if (!tourAutoPlay || prefersReducedMotion) return;
+    const timer = window.setInterval(() => {
+      setActiveStepIndex((prev) => (prev + 1) % GUIDE_STEPS.length);
+    }, 4800);
+    return () => window.clearInterval(timer);
+  }, [tourAutoPlay, prefersReducedMotion]);
+
+  const handleGuideAction = (actionType?: GuideStep['actionType']) => {
+    if (!actionType) return;
+    if (actionType === 'focus_form') {
+      document.getElementById('cargo-select')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      document.getElementById('cargo-select')?.focus();
+    } else if (actionType === 'simulate_delay') {
+      if (appliedQuery.portDelayHours < 7) handleSimulateCongestion();
+      document.getElementById('decision')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } else if (actionType === 'view_follow') {
+      setRequestedPreset('follow');
+      document.getElementById('top')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } else if (actionType === 'view_map') {
+      setRequestedPreset('map');
+      document.getElementById('top')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } else if (actionType === 'open_drawer') {
+      setDrawerOpen(true);
+    }
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -154,6 +271,12 @@ export default function App() {
               Decision
             </a>
             <a
+              href="#guide"
+              className="hover:text-[#14191E] transition-colors whitespace-nowrap shrink-0"
+            >
+              Guide
+            </a>
+            <a
               href="#carriers"
               className="hover:text-[#14191E] transition-colors whitespace-nowrap shrink-0"
             >
@@ -218,6 +341,23 @@ export default function App() {
                 aria-label="Cold-chain shipment evaluator"
                 className="space-y-4 rounded-xl border border-[#DAD8D1] bg-[#FFFFFF] p-6"
               >
+                <div className="space-y-1 border-b border-[#EAE8E1] pb-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-sm font-semibold text-[#14191E]">
+                      Shipment risk evaluator
+                    </h2>
+                    <a
+                      href="#guide"
+                      className="text-xs font-medium text-[#C84B1F] hover:underline whitespace-nowrap shrink-0"
+                    >
+                      6-step guide
+                    </a>
+                  </div>
+                  <p className="text-xs leading-relaxed text-[#60676E]">
+                    Enter your cargo, sea route, berth delay, and remaining cooling hours to check spoilage risk and get a cold-hub or rail diversion plan.
+                  </p>
+                </div>
+
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <div>
                     <label
@@ -333,8 +473,14 @@ export default function App() {
                 }
                 isRerouted={isBackupActive}
                 isEmergency={plan.recommendedAction === 'emergency_containment'}
+                portDelayHours={appliedQuery.portDelayHours}
                 corridorName={plan.corridorName}
+                originPort={plan.originPort}
+                destinationPort={plan.destinationPort}
+                backupName={plan.backup?.carrier}
                 fallbackPhotoUrl={QUAY_IMG}
+                requestedPreset={requestedPreset}
+                onPresetApplied={() => setRequestedPreset(null)}
               />
             </div>
           </div>
@@ -496,6 +642,167 @@ export default function App() {
                 </div>
               </div>
             )}
+          </div>
+        </section>
+
+        {/* Interactive Animated 6-Step Guide */}
+        <section
+          id="guide"
+          aria-label="Interactive step-by-step guide"
+          className="border-b border-[#DFDDD6] bg-[#FAF9F6]"
+        >
+          <div className="mx-auto max-w-[1280px] px-6 py-14">
+            <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between mb-6">
+              <div className="space-y-1 max-w-2xl">
+                <p className="font-mono text-xs tabular-nums text-[#60676E]">
+                  Step {GUIDE_STEPS[activeStepIndex].number} of 06 · {GUIDE_STEPS[activeStepIndex].phase}
+                </p>
+                <h2 className="text-2xl font-semibold tracking-tight text-[#14191E]">
+                  How Tideway works, step by step
+                </h2>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setTourAutoPlay((prev) => !prev)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#CFCBC2] bg-[#FFFFFF] px-3 py-1.5 text-xs font-medium text-[#14191E] hover:border-[#14191E] transition-colors whitespace-nowrap shrink-0"
+                >
+                  {tourAutoPlay ? (
+                    <>
+                      <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Pause tour</span>
+                    </>
+                  ) : (
+                    <>
+                      <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Play tour</span>
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTourAutoPlay(false);
+                    setActiveStepIndex((prev) => (prev - 1 + GUIDE_STEPS.length) % GUIDE_STEPS.length);
+                  }}
+                  aria-label="Previous step"
+                  className="rounded-lg border border-[#CFCBC2] bg-[#FFFFFF] p-1.5 text-[#14191E] hover:border-[#14191E] transition-colors"
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTourAutoPlay(false);
+                    setActiveStepIndex((prev) => (prev + 1) % GUIDE_STEPS.length);
+                  }}
+                  aria-label="Next step"
+                  className="rounded-lg border border-[#CFCBC2] bg-[#FFFFFF] p-1.5 text-[#14191E] hover:border-[#14191E] transition-colors"
+                >
+                  <ChevronRight className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* Step Selector Tabs */}
+            <div
+              role="tablist"
+              aria-label="Tideway walkthrough steps"
+              className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6 mb-6"
+            >
+              {GUIDE_STEPS.map((step, idx) => {
+                const active = idx === activeStepIndex;
+                return (
+                  <button
+                    key={step.number}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => {
+                      setTourAutoPlay(false);
+                      setActiveStepIndex(idx);
+                    }}
+                    className={`rounded-lg border px-3 py-2.5 text-left transition-colors ${
+                      active
+                        ? 'border-[#14191E] bg-[#14191E] text-[#F5F4F0]'
+                        : 'border-[#DAD8D1] bg-[#FFFFFF] text-[#50575E] hover:border-[#9CA2A7] hover:text-[#14191E]'
+                    }`}
+                  >
+                    <div className="font-mono text-[11px] tabular-nums opacity-75">
+                      {step.number}. {step.phase}
+                    </div>
+                    <div className="mt-0.5 text-xs font-semibold truncate">
+                      {step.title}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Animated Active Step Stage */}
+            <div className="overflow-hidden rounded-xl border border-[#DAD8D1] bg-[#FFFFFF]">
+              <div className="h-1 w-full bg-[#ECEAE4]">
+                <div
+                  className="h-full origin-left bg-[#C84B1F] transition-transform duration-300 ease-out"
+                  style={{
+                    transform: `scaleX(${(activeStepIndex + 1) / GUIDE_STEPS.length})`,
+                  }}
+                />
+              </div>
+
+              <div className="p-6 sm:p-8 min-h-[176px] flex flex-col justify-between">
+                <AnimatePresence mode="wait">
+                  <motion.div
+                    key={GUIDE_STEPS[activeStepIndex].number}
+                    initial={prefersReducedMotion ? { opacity: 1 } : { opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={prefersReducedMotion ? { opacity: 1 } : { opacity: 0, y: -8 }}
+                    transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                    className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-center"
+                  >
+                    <div className="lg:col-span-8 space-y-2">
+                      <h3 className="text-lg font-semibold tracking-tight text-[#14191E]">
+                        {GUIDE_STEPS[activeStepIndex].number}. {GUIDE_STEPS[activeStepIndex].title}
+                      </h3>
+                      <p className="text-[15px] leading-relaxed text-[#2C333A]">
+                        {GUIDE_STEPS[activeStepIndex].summary}
+                      </p>
+                      <p className="text-sm leading-relaxed text-[#60676E]">
+                        {GUIDE_STEPS[activeStepIndex].detail}
+                      </p>
+                    </div>
+
+                    <div className="lg:col-span-4 flex lg:justify-end">
+                      {GUIDE_STEPS[activeStepIndex].actionLabel ? (
+                        <button
+                          type="button"
+                          onClick={() => handleGuideAction(GUIDE_STEPS[activeStepIndex].actionType)}
+                          className="inline-flex items-center gap-2 rounded-lg bg-[#14191E] px-4 py-2.5 text-xs font-semibold text-[#F5F4F0] hover:bg-[#C84B1F] transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <span>{GUIDE_STEPS[activeStepIndex].actionLabel}</span>
+                          <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTourAutoPlay(false);
+                            setActiveStepIndex(1);
+                          }}
+                          className="inline-flex items-center gap-2 rounded-lg border border-[#CFCBC2] bg-[#FAF9F6] px-4 py-2.5 text-xs font-semibold text-[#14191E] hover:border-[#14191E] transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <span>Start with Step 02</span>
+                          <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
+                  </motion.div>
+                </AnimatePresence>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -664,45 +971,6 @@ export default function App() {
                   </figcaption>
                 </figure>
               </div>
-            </div>
-          </div>
-        </section>
-
-        {/* How Tideway Works, Audience & Value */}
-        <section
-          id="how-it-works"
-          aria-label="How Tideway works and who it helps"
-          className="border-t border-[#DFDDD6] bg-[#FFFFFF]"
-        >
-          <div className="mx-auto max-w-[1280px] px-6 py-14">
-            <div className="grid grid-cols-1 gap-8 sm:grid-cols-2 lg:grid-cols-4">
-              {[
-                {
-                  title: 'How it works',
-                  body: 'Select a cargo profile and maritime corridor, then enter berth delay and remaining thermal hold hours. Tideway checks vessel ETAs against your safe thermal margin and recommends staying on route, diverting to a cold hub or rail link, or holding on 440V shore power.',
-                },
-                {
-                  title: 'Who it is for',
-                  body: 'Built for cold-chain dispatchers, freight forwarders, port coordinators, and supply-chain operators managing temperature-sensitive biologics, seafood, and chilled freight.',
-                },
-                {
-                  title: 'Who can use it',
-                  body: 'Anyone can test scenarios directly in the browser with no sign-up, and teams on Fetch.ai Agentverse or ASI:One can call the same route guard via Chat Protocol.',
-                },
-                {
-                  title: 'How it helps',
-                  body: 'Flags spoilage risk before containers miss their window, shows the exact backup berth and margin preserved in 3D, and replaces guesswork with clear diversion instructions.',
-                },
-              ].map((item) => (
-                <div key={item.title} className="space-y-2">
-                  <h2 className="text-sm font-semibold tracking-tight text-[#14191E]">
-                    {item.title}
-                  </h2>
-                  <p className="text-sm leading-relaxed text-[#50575E]">
-                    {item.body}
-                  </p>
-                </div>
-              ))}
             </div>
           </div>
         </section>

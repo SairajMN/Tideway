@@ -168,6 +168,42 @@ export const CORRIDORS: readonly CorridorDef[] = [
     altFeederBerth: 'Quay P6',
     altFeederHours: 15.5,
   },
+  {
+    id: 'sin-tpp',
+    name: 'Singapore → Tanjung Pelepas',
+    origin: 'Singapore Tuas Mega',
+    destination: 'Tanjung Pelepas',
+    primaryVessel: 'MV Malacca Reefer',
+    primaryBerth: 'Quay T7',
+    baseSeaHours: 5.5,
+    coldHubName: 'Jurong Cold Vault 2',
+    coldHubBay: 'Cold Bay J1',
+    coldHubTransferHours: 3.2,
+    expressRailName: 'Johor Cold Link',
+    expressRailBay: 'Spur L2',
+    expressRailHours: 4.1,
+    altFeederVessel: 'MV Strait Runner',
+    altFeederBerth: 'Quay T3',
+    altFeederHours: 7.4,
+  },
+  {
+    id: 'mia-kin',
+    name: 'Miami → Kingston',
+    origin: 'PortMiami Reefer',
+    destination: 'Kingston Freeport',
+    primaryVessel: 'MV Biscayne',
+    primaryBerth: 'Quay M5',
+    baseSeaHours: 16.0,
+    coldHubName: 'Port Everglades Cold Hub',
+    coldHubBay: 'Cold Bay E3',
+    coldHubTransferHours: 4.8,
+    expressRailName: 'FEC Reefer Express',
+    expressRailBay: 'Track F4',
+    expressRailHours: 6.4,
+    altFeederVessel: 'MV Antilles',
+    altFeederBerth: 'Quay M8',
+    altFeederHours: 18.2,
+  },
 ] as const;
 
 export function formatHours(hours: number): string {
@@ -368,6 +404,13 @@ export function evaluateColdChainRoute(query: CorridorQuery): ColdChainPlan {
   }
 
   if (primaryOption.viability !== 'safe' && bestBackup) {
+    const primaryOutcome =
+      primaryMargin > 0
+        ? `leaving ${formatHours(primaryMargin)} thermal margin for ${cargo.name}`
+        : primaryMargin === 0
+          ? `leaving 0m thermal margin for ${cargo.name}`
+          : `putting ${cargo.name} ${formatHours(Math.abs(primaryMargin))} past hold limit`;
+
     return {
       valid: true,
       query,
@@ -379,7 +422,7 @@ export function evaluateColdChainRoute(query: CorridorQuery): ColdChainPlan {
       backup: bestBackup,
       recommendedAction: 'reroute_backup',
       options,
-      summary: `${formatHours(query.portDelayHours)} berth congestion pushes ${corridor.primaryVessel} to ${formatHours(primaryEta)} ETA, leaving ${primaryMargin > 0 ? formatHours(primaryMargin) : 'zero'} thermal margin for ${cargo.name}.`,
+      summary: `${formatHours(query.portDelayHours)} berth congestion pushes ${corridor.primaryVessel} to ${formatHours(primaryEta)} ETA, ${primaryOutcome}.`,
       backupSummary: `Divert container to ${bestBackup.carrier} (${bestBackup.berthOrBay}) — ${formatHours(bestBackup.effectiveEtaHours)} transfer preserves ${formatHours(bestBackup.thermalMarginHours)} of safe ${cargo.tempBand} hold.`,
     };
   }
@@ -429,6 +472,8 @@ export function parseColdChainMessage(text: string): CorridorQuery {
   if (/(antwerp|felixstowe|anr|fxt|channel)/.test(lower)) corridorId = 'anr-fxt';
   else if (/(gothenburg|oslo|got|osl|kattegat)/.test(lower)) corridorId = 'got-osl';
   else if (/(busan|osaka|pus|osa|tsushima)/.test(lower)) corridorId = 'pus-osa';
+  else if (/(singapore|pelepas|tuas|malacca|jurong)/.test(lower)) corridorId = 'sin-tpp';
+  else if (/(miami|kingston|everglades|biscayne)/.test(lower)) corridorId = 'mia-kin';
 
   const delayMatch =
     lower.match(/(\d+(?:\.\d+)?)\s*(?:h|hr|hrs|hour|hours)\s*(?:port\s*)?(?:delay|congestion|wait|backed)/) ??

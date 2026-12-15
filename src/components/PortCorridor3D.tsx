@@ -3,7 +3,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
-export type HarborCameraPreset = 'vessel' | 'harbor' | 'coldhub';
+export type HarborCameraPreset = 'follow' | 'map' | 'origin' | 'coldhub' | 'dest';
 
 interface PortCorridor3DProps {
   carrierName: string;
@@ -13,24 +13,41 @@ interface PortCorridor3DProps {
   etaLabel: string;
   isRerouted: boolean;
   isEmergency: boolean;
+  portDelayHours?: number;
   corridorName: string;
+  originPort?: string;
+  destinationPort?: string;
+  backupName?: string;
   fallbackPhotoUrl: string;
+  requestedPreset?: HarborCameraPreset | null;
+  onPresetApplied?: () => void;
 }
 
-const CAMERA_PRESETS: Record<
-  HarborCameraPreset,
+const STATIC_CAMERA_PRESETS: Record<
+  Exclude<HarborCameraPreset, 'follow'>,
   { pos: [number, number, number]; target: [number, number, number] }
 > = {
-  vessel: { pos: [13.6, 7.8, 14.2], target: [0.2, 2.9, -1.3] },
-  harbor: { pos: [17.8, 11.2, 18.4], target: [0.4, 2.1, -2.0] },
-  coldhub: { pos: [-9.8, 6.8, 9.6], target: [-1.4, 2.5, -4.8] },
+  map: { pos: [0.0, 30.5, 36.5], target: [1.0, 0.8, -2.0] },
+  origin: { pos: [-9.2, 8.5, 11.2], target: [-18.5, 2.2, -2.5] },
+  coldhub: { pos: [-3.5, 8.8, 3.0], target: [0.0, 2.2, -12.6] },
+  dest: { pos: [8.8, 10.2, 16.5], target: [17.2, 2.0, 0.8] },
 };
 
-// Scratch vectors allocated once (zero per-frame GC)
+// Scratch math objects allocated once (zero per-frame GC)
 const _targetPos = new THREE.Vector3();
 const _targetLook = new THREE.Vector3();
+const _shipPos = new THREE.Vector3();
+const _shipTangent = new THREE.Vector3();
+const _followOffset = new THREE.Vector3();
 const _dummyMatrix = new THREE.Matrix4();
+const _markerScale = new THREE.Vector3();
+const _markerQuat = new THREE.Quaternion();
+const _markerEuler = new THREE.Euler();
+const _markerPos = new THREE.Vector3();
 const _containerTargetColor = new THREE.Color();
+const _primaryLaneTargetColor = new THREE.Color();
+const _divertLaneTargetColor = new THREE.Color();
+const _destBeaconTargetColor = new THREE.Color();
 
 function createRippleBumpTexture(): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
@@ -52,7 +69,7 @@ function createRippleBumpTexture(): THREE.CanvasTexture {
   const tex = new THREE.CanvasTexture(canvas);
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(16, 16);
+  tex.repeat.set(24, 24);
   return tex;
 }
 
@@ -91,7 +108,6 @@ function createVesselHullGeometry(length: number, beam: number, depth: number) {
   const halfL = length / 2;
   const halfB = beam / 2;
 
-  // Plan-view ship hull contour (bow at +X, flat transom stern at -X)
   shape.moveTo(-halfL, -halfB * 0.86);
   shape.lineTo(halfL * 0.42, -halfB);
   shape.quadraticCurveTo(halfL * 0.86, -halfB * 0.72, halfL, 0);
@@ -106,7 +122,6 @@ function createVesselHullGeometry(length: number, beam: number, depth: number) {
     bevelSize: 0.06,
     bevelSegments: 2,
   });
-  // Extrude builds along +Z; rotate so extrusion rises along +Y
   geo.rotateX(-Math.PI / 2);
   return geo;
 }
@@ -119,26 +134,45 @@ export function PortCorridor3D({
   etaLabel,
   isRerouted,
   isEmergency,
+  portDelayHours = 2,
   corridorName,
+  originPort = 'Origin Port',
+  destinationPort = 'Destination Port',
+  backupName = 'Cold Hub',
   fallbackPhotoUrl,
+  requestedPreset,
+  onPresetApplied,
 }: PortCorridor3DProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
-  const [cameraPreset, setCameraPreset] = useState<HarborCameraPreset>('vessel');
+  const [cameraPreset, setCameraPreset] = useState<HarborCameraPreset>('map');
   const [isPlaying, setIsPlaying] = useState(true);
+  const [speedMultiplier, setSpeedMultiplier] = useState<1 | 2>(1);
+  const [voyageProgress, setVoyageProgress] = useState(0.22);
   const [webglFailed, setWebglFailed] = useState(false);
 
   const stateRef = useRef({
-    cameraPreset: 'vessel' as HarborCameraPreset,
+    cameraPreset: 'map' as HarborCameraPreset,
     transitionActive: false,
     isPlaying: true,
+    speedMultiplier: 1 as 1 | 2,
     isRerouted,
     isEmergency,
+    portDelayHours,
+    voyageProgress: 0.22,
+    manualProgressOverride: null as number | null,
   });
 
   useEffect(() => {
+    const prevRerouted = stateRef.current.isRerouted;
     stateRef.current.isRerouted = isRerouted;
     stateRef.current.isEmergency = isEmergency;
-  }, [isRerouted, isEmergency]);
+    stateRef.current.portDelayHours = portDelayHours;
+    // When diversion state flips mid-voyage, cue the vessel right before the mid-sea decision buoy
+    // so the user watches it change destination at sea toward the empty Cold Hub.
+    if (prevRerouted !== isRerouted && !isEmergency && stateRef.current.voyageProgress > 0.48) {
+      stateRef.current.manualProgressOverride = 0.32;
+    }
+  }, [isRerouted, isEmergency, portDelayHours]);
 
   useEffect(() => {
     stateRef.current.cameraPreset = cameraPreset;
@@ -146,8 +180,19 @@ export function PortCorridor3D({
   }, [cameraPreset]);
 
   useEffect(() => {
+    if (requestedPreset) {
+      setCameraPreset(requestedPreset);
+      onPresetApplied?.();
+    }
+  }, [requestedPreset, onPresetApplied]);
+
+  useEffect(() => {
     stateRef.current.isPlaying = isPlaying;
   }, [isPlaying]);
+
+  useEffect(() => {
+    stateRef.current.speedMultiplier = speedMultiplier;
+  }, [speedMultiplier]);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -203,22 +248,22 @@ export function PortCorridor3D({
     const scene = new THREE.Scene();
     const mistColor = 0xe3e7ea;
     scene.background = new THREE.Color(mistColor);
-    scene.fog = new THREE.FogExp2(mistColor, 0.017);
+    scene.fog = new THREE.FogExp2(mistColor, 0.011);
 
     const pmrem = new THREE.PMREMGenerator(renderer);
     const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
     scene.environment = envTex;
     pmrem.dispose();
 
-    const camera = new THREE.PerspectiveCamera(36, lastW / lastH, 0.1, 180);
-    camera.position.set(...CAMERA_PRESETS.vessel.pos);
+    const camera = new THREE.PerspectiveCamera(38, lastW / lastH, 0.1, 240);
+    camera.position.set(...STATIC_CAMERA_PRESETS.map.pos);
 
     const controls = new OrbitControls(camera, renderer.domElement);
-    controls.target.set(...CAMERA_PRESETS.vessel.target);
-    controls.enablePan = false;
+    controls.target.set(...STATIC_CAMERA_PRESETS.map.target);
+    controls.enablePan = true;
     controls.minDistance = 7;
-    controls.maxDistance = 32;
-    controls.minPolarAngle = 0.25;
+    controls.maxDistance = 62;
+    controls.minPolarAngle = 0.22;
     controls.maxPolarAngle = Math.PI / 2 - 0.08;
     controls.enableDamping = !isSoftwareGl;
     controls.dampingFactor = 0.06;
@@ -227,26 +272,26 @@ export function PortCorridor3D({
     });
     controls.update();
 
-    // Balanced Nordic coastal lighting rig
-    const hemiLight = new THREE.HemisphereLight(0xe4eff8, 0x7b8994, 0.92);
+    // Lighting rig
+    const hemiLight = new THREE.HemisphereLight(0xe4eff8, 0x7b8994, 0.94);
     scene.add(hemiLight);
 
-    const sunLight = new THREE.DirectionalLight(0xfff2e0, 2.05);
-    sunLight.position.set(14, 21, 13);
+    const sunLight = new THREE.DirectionalLight(0xfff2e0, 2.0);
+    sunLight.position.set(18, 28, 18);
     sunLight.castShadow = !isSoftwareGl;
     sunLight.shadow.mapSize.set(1024, 1024);
     sunLight.shadow.camera.near = 2;
-    sunLight.shadow.camera.far = 55;
-    sunLight.shadow.camera.left = -20;
-    sunLight.shadow.camera.right = 20;
-    sunLight.shadow.camera.top = 16;
-    sunLight.shadow.camera.bottom = -16;
+    sunLight.shadow.camera.far = 90;
+    sunLight.shadow.camera.left = -34;
+    sunLight.shadow.camera.right = 34;
+    sunLight.shadow.camera.top = 26;
+    sunLight.shadow.camera.bottom = -26;
     sunLight.shadow.bias = -0.0005;
     sunLight.shadow.normalBias = 0.02;
     scene.add(sunLight);
 
-    const rimLight = new THREE.DirectionalLight(0xd2e5f5, 0.58);
-    rimLight.position.set(-15, 10, -14);
+    const rimLight = new THREE.DirectionalLight(0xd2e5f5, 0.56);
+    rimLight.position.set(-20, 14, -18);
     scene.add(rimLight);
 
     // Procedural textures & PBR materials
@@ -256,11 +301,23 @@ export function PortCorridor3D({
     concreteBump.anisotropy = renderer.capabilities.getMaxAnisotropy();
 
     const waterMat = new THREE.MeshStandardMaterial({
-      color: 0x6f8794,
-      roughness: 0.24,
+      color: 0x6b8492,
+      roughness: 0.22,
       metalness: 0.16,
       bumpMap: rippleBump,
       bumpScale: 0.035,
+    });
+    const coastTerrainMat = new THREE.MeshStandardMaterial({
+      color: 0xc2c5be,
+      roughness: 0.92,
+      metalness: 0.02,
+      bumpMap: concreteBump,
+      bumpScale: 0.025,
+    });
+    const mossHillMat = new THREE.MeshStandardMaterial({
+      color: 0x7f8e82,
+      roughness: 0.94,
+      metalness: 0.01,
     });
     const quayConcreteMat = new THREE.MeshStandardMaterial({
       color: 0xd8d7d2,
@@ -270,7 +327,7 @@ export function PortCorridor3D({
       bumpScale: 0.02,
     });
     const quayWaterlineMat = new THREE.MeshStandardMaterial({
-      color: 0x878b8c,
+      color: 0x838789,
       roughness: 0.9,
       metalness: 0.04,
     });
@@ -286,6 +343,16 @@ export function PortCorridor3D({
       roughness: 0.46,
       metalness: 0.24,
     });
+    const hullCharcoalMat = new THREE.MeshStandardMaterial({
+      color: 0x3b444b,
+      roughness: 0.54,
+      metalness: 0.2,
+    });
+    const hullTealMat = new THREE.MeshStandardMaterial({
+      color: 0x2f4d52,
+      roughness: 0.5,
+      metalness: 0.22,
+    });
     const hullOxideMat = new THREE.MeshStandardMaterial({
       color: 0x8e3626,
       roughness: 0.62,
@@ -296,6 +363,16 @@ export function PortCorridor3D({
       roughness: 0.44,
       metalness: 0.12,
     });
+    const cargoSandMat = new THREE.MeshStandardMaterial({
+      color: 0xbfb49f,
+      roughness: 0.58,
+      metalness: 0.12,
+    });
+    const cargoSteelBlueMat = new THREE.MeshStandardMaterial({
+      color: 0x526b7a,
+      roughness: 0.52,
+      metalness: 0.18,
+    });
     const reeferUnitMat = new THREE.MeshStandardMaterial({
       color: 0xbac0c5,
       roughness: 0.32,
@@ -305,6 +382,11 @@ export function PortCorridor3D({
       color: 0xd3d7da,
       roughness: 0.42,
       metalness: 0.45,
+    });
+    const slateMat = new THREE.MeshStandardMaterial({
+      color: 0x2d4f5e,
+      roughness: 0.38,
+      metalness: 0.22,
     });
     const accentOrangeMat = new THREE.MeshStandardMaterial({
       color: 0xc84b1f,
@@ -328,6 +410,57 @@ export function PortCorridor3D({
       roughness: 0.34,
       metalness: 0.18,
     });
+    const primaryLaneMat = new THREE.MeshStandardMaterial({
+      color: 0x2d5a6e,
+      roughness: 0.4,
+      metalness: 0.1,
+      transparent: true,
+      opacity: 0.72,
+    });
+    const divertLaneMat = new THREE.MeshStandardMaterial({
+      color: 0xc84b1f,
+      roughness: 0.4,
+      metalness: 0.1,
+      transparent: true,
+      opacity: 0.38,
+    });
+    const approachLaneMat = new THREE.MeshStandardMaterial({
+      color: 0x2d5a6e,
+      roughness: 0.4,
+      metalness: 0.1,
+      transparent: true,
+      opacity: 0.75,
+    });
+    const wakeMat = new THREE.MeshBasicMaterial({
+      color: 0xf4f7f9,
+      transparent: true,
+      opacity: 0.4,
+      depthWrite: false,
+    });
+    const shoreBeaconMat = new THREE.MeshStandardMaterial({
+      color: 0x2d5a6e,
+      emissive: 0x2d5a6e,
+      emissiveIntensity: 0.3,
+      roughness: 0.3,
+    });
+    const destStatusBeaconMat = new THREE.MeshStandardMaterial({
+      color: 0x2d5a6e,
+      emissive: 0x2d5a6e,
+      emissiveIntensity: 0.35,
+      roughness: 0.3,
+    });
+    const buoyGreenMat = new THREE.MeshStandardMaterial({
+      color: 0x2e6f5e,
+      roughness: 0.45,
+      metalness: 0.15,
+    });
+    const decisionRingMat = new THREE.MeshStandardMaterial({
+      color: 0xc84b1f,
+      roughness: 0.35,
+      metalness: 0.15,
+      transparent: true,
+      opacity: 0.75,
+    });
 
     const geometriesToDispose: THREE.BufferGeometry[] = [];
     const trackGeo = <T extends THREE.BufferGeometry>(g: T): T => {
@@ -335,376 +468,728 @@ export function PortCorridor3D({
       return g;
     };
 
-    // 1. Calm North Sea Harbor Water
-    const waterPlane = new THREE.Mesh(
-      trackGeo(new THREE.PlaneGeometry(180, 180)),
-      waterMat
-    );
+    // Shared reusable geometries
+    const containerGeo = trackGeo(new THREE.BoxGeometry(2.0, 0.84, 0.86));
+    const reeferCapGeo = trackGeo(new THREE.BoxGeometry(0.1, 0.7, 0.74));
+    const bollardGeo = trackGeo(new THREE.CylinderGeometry(0.11, 0.14, 0.28, 10));
+    const shipContainerGeo = trackGeo(new THREE.BoxGeometry(1.75, 0.74, 0.74));
+    const shipReeferCapGeo = trackGeo(new THREE.BoxGeometry(0.08, 0.62, 0.62));
+    const lowerHullGeo = trackGeo(createVesselHullGeometry(9.8, 2.35, 0.4));
+    const upperHullGeo = trackGeo(createVesselHullGeometry(10.0, 2.45, 0.82));
+
+    // Reusable multi-part container vessel builder (hero reefer + docked port ship + waiting queue ships)
+    const buildContainerShip = (opts: {
+      hullMat: THREE.Material;
+      cargoMat: THREE.Material;
+      isHero?: boolean;
+      scale?: number;
+    }) => {
+      const root = new THREE.Group();
+      const hullAnchor = new THREE.Group();
+      root.add(hullAnchor);
+      const s = opts.scale ?? 1;
+      hullAnchor.scale.setScalar(s);
+
+      const lower = new THREE.Mesh(lowerHullGeo, hullOxideMat);
+      lower.position.y = -0.1;
+      hullAnchor.add(lower);
+
+      const upper = new THREE.Mesh(upperHullGeo, opts.hullMat);
+      upper.position.y = 0.3;
+      upper.castShadow = true;
+      upper.receiveShadow = true;
+      hullAnchor.add(upper);
+
+      const deck = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(7.5, 0.1, 2.2)),
+        quayConcreteMat
+      );
+      deck.position.set(-0.45, 1.18, 0);
+      deck.receiveShadow = true;
+      hullAnchor.add(deck);
+
+      const bBase = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(1.7, 1.32, 2.0)),
+        whiteSteelMat
+      );
+      bBase.position.set(-3.45, 1.84, 0);
+      bBase.castShadow = true;
+      hullAnchor.add(bBase);
+
+      const bMid = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(1.35, 0.6, 1.72)),
+        whiteSteelMat
+      );
+      bMid.position.set(-3.5, 2.76, 0);
+      bMid.castShadow = true;
+      hullAnchor.add(bMid);
+
+      const bDeck = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.98, 0.46, 2.4)),
+        whiteSteelMat
+      );
+      bDeck.position.set(-3.34, 3.24, 0);
+      bDeck.castShadow = true;
+      hullAnchor.add(bDeck);
+
+      const bGlass = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(1.04, 0.22, 1.8)),
+        bridgeGlassMat
+      );
+      bGlass.position.set(-3.32, 3.28, 0);
+      hullAnchor.add(bGlass);
+
+      const funnel = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.54, 0.9, 0.48)),
+        opts.hullMat
+      );
+      funnel.position.set(-4.1, 3.32, 0);
+      funnel.rotation.z = 0.14;
+      funnel.castShadow = true;
+      hullAnchor.add(funnel);
+
+      const collar = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.57, 0.15, 0.51)),
+        opts.isHero ? accentOrangeMat : slateMat
+      );
+      collar.position.set(-4.13, 3.6, 0);
+      collar.rotation.z = 0.14;
+      hullAnchor.add(collar);
+
+      const mast = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.03, 0.045, 1.05, 8)),
+        whiteSteelMat
+      );
+      mast.position.set(-3.3, 3.96, 0);
+      hullAnchor.add(mast);
+
+      const radar = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.1, 0.06, 0.72)),
+        whiteSteelMat
+      );
+      radar.position.set(-3.3, 4.42, 0);
+      hullAnchor.add(radar);
+
+      [-1.1, 0.75, 2.6].forEach((bx, bi) => {
+        [-0.44, 0.44].forEach((rz, ri) => {
+          const c1 = new THREE.Mesh(shipContainerGeo, opts.cargoMat);
+          c1.position.set(bx, 1.58, rz);
+          c1.castShadow = true;
+          hullAnchor.add(c1);
+
+          if (opts.isHero) {
+            const cap1 = new THREE.Mesh(shipReeferCapGeo, reeferUnitMat);
+            cap1.position.set(bx + 0.87, 1.58, rz);
+            hullAnchor.add(cap1);
+          }
+
+          const isTracked = Boolean(opts.isHero && bi === 1 && ri === 1);
+          if (bi < 2 || ri === 0) {
+            const c2 = new THREE.Mesh(
+              shipContainerGeo,
+              isTracked ? trackedContainerMat : opts.cargoMat
+            );
+            c2.position.set(bx, 2.34, rz);
+            c2.castShadow = true;
+            hullAnchor.add(c2);
+
+            if (opts.isHero) {
+              const cap2 = new THREE.Mesh(shipReeferCapGeo, reeferUnitMat);
+              cap2.position.set(bx + 0.87, 2.34, rz);
+              hullAnchor.add(cap2);
+            }
+          }
+        });
+      });
+
+      const bowMast = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.025, 0.04, 1.05, 8)),
+        whiteSteelMat
+      );
+      bowMast.position.set(4.15, 1.7, 0);
+      hullAnchor.add(bowMast);
+
+      return { root, hullAnchor, radar };
+    };
+
+    const buildGantryCrane = (beamMat: THREE.Material) => {
+      const g = new THREE.Group();
+      const legGeo = trackGeo(new THREE.BoxGeometry(0.22, 5.4, 0.22));
+      [
+        [-1.25, -2.8],
+        [1.25, -2.8],
+        [-1.25, -5.2],
+        [1.25, -5.2],
+      ].forEach(([lx, lz]) => {
+        const leg = new THREE.Mesh(legGeo, craneSteelMat);
+        leg.position.set(lx, 3.9, lz);
+        leg.castShadow = true;
+        g.add(leg);
+      });
+      const portalBeam = trackGeo(new THREE.BoxGeometry(2.74, 0.24, 0.26));
+      for (const pz of [-2.8, -5.2]) {
+        const b1 = new THREE.Mesh(portalBeam, craneSteelMat);
+        b1.position.set(0, 3.1, pz);
+        g.add(b1);
+        const b2 = new THREE.Mesh(portalBeam, craneSteelMat);
+        b2.position.set(0, 6.45, pz);
+        g.add(b2);
+      }
+      const boom = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.38, 0.34, 10.6)), beamMat);
+      boom.position.set(0, 6.25, -2.0);
+      boom.castShadow = true;
+      g.add(boom);
+
+      const apex = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.4, 0.22, 0.22)), beamMat);
+      apex.position.set(0, 8.1, -4.0);
+      g.add(apex);
+
+      const machineHouse = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(1.65, 0.9, 2.1)),
+        whiteSteelMat
+      );
+      machineHouse.position.set(0, 6.85, -4.4);
+      machineHouse.castShadow = true;
+      g.add(machineHouse);
+
+      const trolley = new THREE.Group();
+      const cab = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.75, 0.38, 0.9)), darkSteelMat);
+      cab.position.set(0, 5.88, 0);
+      trolley.add(cab);
+      const cableGeo = trackGeo(new THREE.CylinderGeometry(0.015, 0.015, 1.9, 6));
+      for (const cx of [-0.6, 0.6]) {
+        const cable = new THREE.Mesh(cableGeo, darkSteelMat);
+        cable.position.set(cx, 4.88, 0);
+        trolley.add(cable);
+      }
+      const spreader = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.9, 0.15, 0.8)), beamMat);
+      spreader.position.set(0, 3.92, 0);
+      trolley.add(spreader);
+      trolley.position.set(0, 0, 1.2);
+      g.add(trolley);
+
+      return { group: g, trolley };
+    };
+
+    const addReeferStack = (parent: THREE.Group, x: number, y: number, z: number) => {
+      const unit = new THREE.Mesh(containerGeo, whiteSteelMat);
+      unit.position.set(x, y, z);
+      unit.castShadow = true;
+      unit.receiveShadow = true;
+      parent.add(unit);
+      const cap = new THREE.Mesh(reeferCapGeo, reeferUnitMat);
+      cap.position.set(x + 0.99, y, z);
+      parent.add(cap);
+    };
+
+    // 1. Open Sea & Northern Coastline
+    const waterPlane = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(240, 240)), waterMat);
     waterPlane.rotation.x = -Math.PI / 2;
     waterPlane.receiveShadow = true;
     scene.add(waterPlane);
 
-    // 2. Concrete Port Quay & Cold-Storage Terminal (z <= -2.1)
-    const quayGroup = new THREE.Group();
-    const quayLength = 42;
-    const quayDepth = 16;
+    const coastalShelf = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(88, 0.45, 24)),
+      coastTerrainMat
+    );
+    coastalShelf.position.set(0, 0.18, -22);
+    coastalShelf.receiveShadow = true;
+    scene.add(coastalShelf);
 
-    const quayBase = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(quayLength, 0.35, quayDepth)),
+    const hillGeo = trackGeo(new THREE.CylinderGeometry(3.8, 6.2, 2.2, 7));
+    [
+      [-26, 1.0, -20.5, 1.4],
+      [-11, 0.9, -22.5, 1.2],
+      [7, 1.1, -23.0, 1.5],
+      [25, 0.95, -20.0, 1.3],
+    ].forEach(([hx, hy, hz, hs]) => {
+      const hill = new THREE.Mesh(hillGeo, mossHillMat);
+      hill.position.set(hx, hy, hz);
+      hill.scale.set(hs * 1.3, 1, hs);
+      hill.receiveShadow = true;
+      scene.add(hill);
+    });
+
+    // 2A. ORIGIN / 440V SHORE-POWER QUAY (Far West, x = -19.5)
+    const originGroup = new THREE.Group();
+    originGroup.position.set(-19.5, 0, 0);
+
+    const originBase = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(15.5, 0.35, 9.4)),
       quayWaterlineMat
     );
-    quayBase.position.set(0, 0.16, -2.2 - quayDepth / 2);
-    quayGroup.add(quayBase);
+    originBase.position.set(0, 0.16, -6.2);
+    originGroup.add(originBase);
 
-    const quayDeck = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(quayLength, 0.92, quayDepth)),
+    const originDeck = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(15.5, 0.92, 9.4)),
       quayConcreteMat
     );
-    quayDeck.position.set(0, 0.78, -2.2 - quayDepth / 2);
-    quayDeck.castShadow = true;
-    quayDeck.receiveShadow = true;
-    quayGroup.add(quayDeck);
+    originDeck.position.set(0, 0.78, -6.2);
+    originDeck.castShadow = true;
+    originDeck.receiveShadow = true;
+    originGroup.add(originDeck);
 
-    // Subtle safety curb along berth edge
-    const curb = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(quayLength, 0.08, 0.18)),
+    const originCurb = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(15.5, 0.08, 0.18)),
       accentOrangeMat
     );
-    curb.position.set(0, 1.28, -2.3);
-    quayGroup.add(curb);
+    originCurb.position.set(0, 1.28, -1.6);
+    originGroup.add(originCurb);
 
-    // Recessed crane rails along the quay
-    const craneRailGeo = trackGeo(new THREE.BoxGeometry(28, 0.05, 0.1));
-    for (const rz of [-3.0, -5.6]) {
-      const rail = new THREE.Mesh(craneRailGeo, darkSteelMat);
-      rail.position.set(0, 1.265, rz);
-      quayGroup.add(rail);
+    for (let i = 0; i < 5; i++) {
+      const b = new THREE.Mesh(bollardGeo, darkSteelMat);
+      b.position.set(-5.2 + i * 2.6, 1.38, -1.8);
+      originGroup.add(b);
     }
 
-    // Rubber quay fenders & mooring bollards (InstancedMesh)
-    const bollardGeo = trackGeo(new THREE.CylinderGeometry(0.11, 0.14, 0.28, 10));
-    const bollardCount = 12;
-    const bollards = new THREE.InstancedMesh(bollardGeo, darkSteelMat, bollardCount);
-    for (let i = 0; i < bollardCount; i++) {
-      _dummyMatrix.makeTranslation(-14 + i * 2.55, 1.38, -2.48);
-      bollards.setMatrixAt(i, _dummyMatrix);
-    }
-    bollards.instanceMatrix.needsUpdate = true;
-    bollards.computeBoundingSphere();
-    quayGroup.add(bollards);
+    // 440V Shore-Power Reefer Rack
+    const shoreRack = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.7, 1.3, 0.9)),
+      darkSteelMat
+    );
+    shoreRack.position.set(-2.5, 1.9, -3.1);
+    shoreRack.castShadow = true;
+    originGroup.add(shoreRack);
 
-    const fenderGeo = trackGeo(new THREE.BoxGeometry(0.55, 0.5, 0.18));
-    for (let x = -11; x <= 11; x += 2.75) {
-      const fender = new THREE.Mesh(fenderGeo, darkSteelMat);
-      fender.position.set(x, 0.78, -2.14);
-      quayGroup.add(fender);
-    }
+    const shoreBeacon = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.5, 0.24, 0.95)),
+      shoreBeaconMat
+    );
+    shoreBeacon.position.set(-2.5, 2.62, -3.1);
+    originGroup.add(shoreBeacon);
 
-    // Cold-Storage Hub Vault (Back-Left of quay, x = -4.2, z = -9.6)
+    [-4.8, 3.6].forEach((rx, ri) => {
+      [-7.4, -8.7].forEach((rz, zi) => {
+        addReeferStack(originGroup, rx, 1.68, rz);
+        if ((ri + zi) % 2 === 0) addReeferStack(originGroup, rx, 2.53, rz);
+      });
+    });
+
+    const originCrane = buildGantryCrane(accentOrangeMat);
+    originCrane.group.position.set(0.6, 0, 0.4);
+    originGroup.add(originCrane.group);
+    scene.add(originGroup);
+
+    // 2B. BACKUP COLD-STORAGE HUB & EXPRESS RAIL TERMINAL (Center-North, x = 0, z = -14.8)
     const coldHubGroup = new THREE.Group();
+
+    const hubQuayBase = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(19, 0.35, 10.5)),
+      quayWaterlineMat
+    );
+    hubQuayBase.position.set(0, 0.16, -14.8);
+    coldHubGroup.add(hubQuayBase);
+
+    const hubQuayDeck = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(19, 0.92, 10.5)),
+      quayConcreteMat
+    );
+    hubQuayDeck.position.set(0, 0.78, -14.8);
+    hubQuayDeck.castShadow = true;
+    hubQuayDeck.receiveShadow = true;
+    coldHubGroup.add(hubQuayDeck);
+
+    const hubCurb = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(19, 0.08, 0.18)),
+      accentOrangeMat
+    );
+    hubCurb.position.set(0, 1.28, -9.62);
+    coldHubGroup.add(hubCurb);
+
     const vaultBody = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(10.5, 3.1, 4.8)),
+      trackGeo(new THREE.BoxGeometry(11.6, 3.2, 4.9)),
       warehouseMat
     );
-    vaultBody.position.set(-4.2, 2.78, -9.8);
+    vaultBody.position.set(0, 2.84, -16.8);
     vaultBody.castShadow = true;
     vaultBody.receiveShadow = true;
     coldHubGroup.add(vaultBody);
 
     const vaultGlass = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(9.6, 0.55, 0.08)),
+      trackGeo(new THREE.BoxGeometry(10.6, 0.55, 0.08)),
       bridgeGlassMat
     );
-    vaultGlass.position.set(-4.2, 3.65, -7.38);
+    vaultGlass.position.set(0, 3.75, -14.34);
     coldHubGroup.add(vaultGlass);
 
-    // Insulated cold loading bays
-    const bayDoorGeo = trackGeo(new THREE.BoxGeometry(1.25, 1.5, 0.1));
-    for (const bx of [-7.2, -5.2, -3.2, -1.2]) {
+    const bayDoorGeo = trackGeo(new THREE.BoxGeometry(1.3, 1.55, 0.1));
+    for (const bx of [-3.6, -1.2, 1.2, 3.6]) {
       const door = new THREE.Mesh(bayDoorGeo, darkSteelMat);
-      door.position.set(bx, 1.98, -7.38);
+      door.position.set(bx, 2.02, -14.34);
       coldHubGroup.add(door);
     }
 
-    // Roof thermal chiller units
-    const chillerGeo = trackGeo(new THREE.BoxGeometry(1.7, 0.55, 1.1));
-    for (const cx of [-6.8, -4.2, -1.6]) {
+    const chillerGeo = trackGeo(new THREE.BoxGeometry(1.8, 0.55, 1.15));
+    for (const cx of [-3.4, 0, 3.4]) {
       const chiller = new THREE.Mesh(chillerGeo, reeferUnitMat);
-      chiller.position.set(cx, 4.6, -9.8);
+      chiller.position.set(cx, 4.7, -16.8);
       chiller.castShadow = true;
       coldHubGroup.add(chiller);
     }
 
-    // Cold-Hub accent fascia stripe
-    const fascia = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(10.54, 0.16, 4.84)),
+    const vaultFascia = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(11.66, 0.18, 4.96)),
       accentOrangeMat
     );
-    fascia.position.set(-4.2, 4.25, -9.8);
-    coldHubGroup.add(fascia);
-    quayGroup.add(coldHubGroup);
+    vaultFascia.position.set(0, 4.35, -16.8);
+    coldHubGroup.add(vaultFascia);
 
-    // Quay Reefer Container Yard Stacks (neat white refrigerated units)
-    const containerGeo = trackGeo(new THREE.BoxGeometry(2.1, 0.86, 0.88));
-    const reeferCapGeo = trackGeo(new THREE.BoxGeometry(0.1, 0.72, 0.76));
-    const addQuayReefer = (x: number, y: number, z: number) => {
-      const unit = new THREE.Mesh(containerGeo, whiteSteelMat);
-      unit.position.set(x, y, z);
-      unit.castShadow = true;
-      unit.receiveShadow = true;
-      quayGroup.add(unit);
-
-      const cap = new THREE.Mesh(reeferCapGeo, reeferUnitMat);
-      cap.position.set(x + 1.04, y, z);
-      quayGroup.add(cap);
-    };
-
-    const yardXs = [3.6, 6.1, 8.6];
-    const yardZs = [-7.6, -8.8, -10.0];
-    yardXs.forEach((yx, xi) => {
-      yardZs.forEach((yz, zi) => {
-        addQuayReefer(yx, 1.68, yz);
-        if ((xi + zi) % 2 === 0) {
-          addQuayReefer(yx, 2.55, yz);
-        }
-      });
-    });
-
-    scene.add(quayGroup);
-
-    // 3. Composite Multi-Part Ship-to-Shore Gantry Crane (THREE.Group)
-    const craneGroup = new THREE.Group();
-    const legGeo = trackGeo(new THREE.BoxGeometry(0.24, 5.8, 0.24));
-    const legPositions: [number, number][] = [
-      [-1.35, -3.0],
-      [1.35, -3.0],
-      [-1.35, -5.6],
-      [1.35, -5.6],
-    ];
-    legPositions.forEach(([lx, lz]) => {
-      const leg = new THREE.Mesh(legGeo, craneSteelMat);
-      leg.position.set(lx, 4.15, lz);
-      leg.castShadow = true;
-      craneGroup.add(leg);
-    });
-
-    // Cross portal beams
-    const portalBeamX = trackGeo(new THREE.BoxGeometry(2.94, 0.26, 0.28));
-    for (const pz of [-3.0, -5.6]) {
-      const b1 = new THREE.Mesh(portalBeamX, craneSteelMat);
-      b1.position.set(0, 3.3, pz);
-      craneGroup.add(b1);
-
-      const b2 = new THREE.Mesh(portalBeamX, craneSteelMat);
-      b2.position.set(0, 6.9, pz);
-      craneGroup.add(b2);
-    }
-
-    // Horizontal cantilever boom extending over vessel berth (+Z)
-    const boomBeam = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(0.42, 0.36, 11.4)),
-      accentOrangeMat
-    );
-    boomBeam.position.set(0, 6.65, -2.1);
-    boomBeam.castShadow = true;
-    craneGroup.add(boomBeam);
-
-    // A-frame apex & stay cables
-    const apexFrame = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(2.6, 0.24, 0.24)),
-      accentOrangeMat
-    );
-    apexFrame.position.set(0, 8.65, -4.3);
-    craneGroup.add(apexFrame);
-
-    const stayGeo = trackGeo(new THREE.CylinderGeometry(0.03, 0.03, 5.2, 6));
-    const stayFront = new THREE.Mesh(stayGeo, darkSteelMat);
-    stayFront.position.set(0, 7.65, -0.65);
-    stayFront.rotation.x = 1.18;
-    craneGroup.add(stayFront);
-
-    const stayRear = new THREE.Mesh(stayGeo, darkSteelMat);
-    stayRear.position.set(0, 7.65, -6.2);
-    stayRear.rotation.x = -0.92;
-    craneGroup.add(stayRear);
-
-    // Machinery house atop gantry
-    const machineHouse = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(1.75, 0.95, 2.3)),
-      whiteSteelMat
-    );
-    machineHouse.position.set(0, 7.32, -4.8);
-    machineHouse.castShadow = true;
-    craneGroup.add(machineHouse);
-
-    // Suspended spreader hoist trolley (slides gently over cargo)
-    const trolleyGroup = new THREE.Group();
-    const trolleyCab = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(0.8, 0.42, 0.95)),
+    // Cold-Hub Open/Empty Berth Green Clearance Signal
+    const coldHubTower = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.16, 0.22, 3.0, 8)),
       darkSteelMat
     );
-    trolleyCab.position.set(0, 6.26, 0);
-    trolleyGroup.add(trolleyCab);
+    coldHubTower.position.set(-8.2, 2.7, -10.4);
+    coldHubGroup.add(coldHubTower);
 
-    const cableGeo = trackGeo(new THREE.CylinderGeometry(0.015, 0.015, 2.1, 6));
-    for (const cx of [-0.65, 0.65]) {
-      const cable = new THREE.Mesh(cableGeo, darkSteelMat);
-      cable.position.set(cx, 5.15, 0);
-      trolleyGroup.add(cable);
+    const coldHubBeacon = new THREE.Mesh(
+      trackGeo(new THREE.SphereGeometry(0.34, 12, 10)),
+      buoyGreenMat
+    );
+    coldHubBeacon.position.set(-8.2, 4.4, -10.4);
+    coldHubGroup.add(coldHubBeacon);
+
+    // Cold-Hub Gantry Crane ready for diverted reefers (over empty berth at z = -7.65)
+    const coldHubCrane = buildGantryCrane(accentOrangeMat);
+    coldHubCrane.group.position.set(1.2, 0, -7.8);
+    coldHubGroup.add(coldHubCrane.group);
+
+    // Intermodal Express Rail Viaduct (Cold Hub -> Destination Port)
+    const railBed = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(54, 0.55, 2.2)),
+      quayWaterlineMat
+    );
+    railBed.position.set(1, 0.96, -11.4);
+    railBed.receiveShadow = true;
+    coldHubGroup.add(railBed);
+
+    const trackRailGeo = trackGeo(new THREE.BoxGeometry(54, 0.08, 0.09));
+    for (const rz of [-11.0, -11.8]) {
+      const rail = new THREE.Mesh(trackRailGeo, darkSteelMat);
+      rail.position.set(1, 1.28, rz);
+      coldHubGroup.add(rail);
     }
 
-    const spreader = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(2.05, 0.16, 0.84)),
-      accentOrangeMat
-    );
-    spreader.position.set(0, 4.1, 0);
-    trolleyGroup.add(spreader);
-
-    trolleyGroup.position.set(0, 0, 1.35);
-    craneGroup.add(trolleyGroup);
-
-    craneGroup.position.set(1.2, 0, 0);
-    scene.add(craneGroup);
-
-    // 4. Composite Multi-Part Coastal Reefer Vessel (THREE.Group)
-    const vesselGroup = new THREE.Group();
-
-    // Lower oxide-red waterline hull + upper maritime navy freeboard hull
-    const lowerHull = new THREE.Mesh(
-      trackGeo(createVesselHullGeometry(12.2, 2.85, 0.45)),
-      hullOxideMat
-    );
-    lowerHull.position.y = -0.1;
-    vesselGroup.add(lowerHull);
-
-    const upperHull = new THREE.Mesh(
-      trackGeo(createVesselHullGeometry(12.4, 2.95, 0.92)),
+    // Animated Express Reefer Rail Shuttle
+    const trainGroup = new THREE.Group();
+    const locoBody = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(2.3, 1.1, 0.96)),
       hullNavyMat
     );
-    upperHull.position.y = 0.35;
-    upperHull.castShadow = true;
-    upperHull.receiveShadow = true;
-    vesselGroup.add(upperHull);
+    locoBody.position.set(3.4, 1.88, 0);
+    locoBody.castShadow = true;
+    trainGroup.add(locoBody);
 
-    // White deck coaming rim
-    const deckFloor = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(9.4, 0.1, 2.68)),
+    const locoCabStripe = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(2.34, 0.22, 0.98)),
+      accentOrangeMat
+    );
+    locoCabStripe.position.set(3.4, 2.1, 0);
+    trainGroup.add(locoCabStripe);
+
+    const railFlatGeo = trackGeo(new THREE.BoxGeometry(2.3, 0.2, 0.92));
+    for (let ci = 0; ci < 3; ci++) {
+      const cx = 0.8 - ci * 2.55;
+      const flat = new THREE.Mesh(railFlatGeo, darkSteelMat);
+      flat.position.set(cx, 1.44, 0);
+      trainGroup.add(flat);
+
+      const carBox = new THREE.Mesh(containerGeo, ci === 1 ? trackedContainerMat : whiteSteelMat);
+      carBox.position.set(cx, 1.96, 0);
+      carBox.castShadow = true;
+      trainGroup.add(carBox);
+    }
+    trainGroup.position.set(4, 0, -11.4);
+    coldHubGroup.add(trainGroup);
+    scene.add(coldHubGroup);
+
+    // 2C. DESTINATION PORT TERMINAL (East, x = +19.5) — 2 BERTHS: EAST DOCKED + WEST APPROACH
+    const destGroup = new THREE.Group();
+    destGroup.position.set(19.5, 0, 0);
+
+    const destBase = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(24.0, 0.35, 9.6)),
+      quayWaterlineMat
+    );
+    destBase.position.set(0, 0.16, -5.4);
+    destGroup.add(destBase);
+
+    const destDeck = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(24.0, 0.92, 9.6)),
       quayConcreteMat
     );
-    deckFloor.position.set(-0.6, 1.32, 0);
-    deckFloor.receiveShadow = true;
-    vesselGroup.add(deckFloor);
+    destDeck.position.set(0, 0.78, -5.4);
+    destDeck.castShadow = true;
+    destDeck.receiveShadow = true;
+    destGroup.add(destDeck);
 
-    // Stepped Nordic white bridge superstructure (aft at x = -4.2)
-    const bridgeBase = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(2.1, 1.55, 2.45)),
-      whiteSteelMat
+    const destCurb = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(24.0, 0.08, 0.18)),
+      slateMat
     );
-    bridgeBase.position.set(-4.35, 2.08, 0);
-    bridgeBase.castShadow = true;
-    vesselGroup.add(bridgeBase);
+    destCurb.position.set(0, 1.28, -0.7);
+    destGroup.add(destCurb);
 
-    const bridgeMid = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(1.65, 0.72, 2.1)),
-      whiteSteelMat
+    // Destination Berth Congestion Status Signal Tower
+    const destTower = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.18, 0.24, 3.2, 8)),
+      darkSteelMat
     );
-    bridgeMid.position.set(-4.4, 3.15, 0);
-    bridgeMid.castShadow = true;
-    vesselGroup.add(bridgeMid);
+    destTower.position.set(-10.8, 2.8, -1.5);
+    destGroup.add(destTower);
 
-    // Bridge wings & panoramic navigation glass
-    const bridgeDeck = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(1.15, 0.56, 2.95)),
-      whiteSteelMat
+    const destBeacon = new THREE.Mesh(
+      trackGeo(new THREE.SphereGeometry(0.36, 12, 10)),
+      destStatusBeaconMat
     );
-    bridgeDeck.position.set(-4.2, 3.74, 0);
-    bridgeDeck.castShadow = true;
-    vesselGroup.add(bridgeDeck);
+    destBeacon.position.set(-10.8, 4.6, -1.5);
+    destGroup.add(destBeacon);
 
-    const bridgeGlass = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(1.2, 0.28, 2.2)),
-      bridgeGlassMat
+    for (let i = 0; i < 8; i++) {
+      const b = new THREE.Mesh(bollardGeo, darkSteelMat);
+      b.position.set(-9.6 + i * 2.75, 1.38, -0.9);
+      destGroup.add(b);
+    }
+
+    const destWarehouse = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(8.2, 2.6, 3.6)),
+      warehouseMat
     );
-    bridgeGlass.position.set(-4.18, 3.78, 0);
-    vesselGroup.add(bridgeGlass);
+    destWarehouse.position.set(5.2, 2.54, -7.2);
+    destWarehouse.castShadow = true;
+    destWarehouse.receiveShadow = true;
+    destGroup.add(destWarehouse);
 
-    // Maritime funnel & radar mast
-    const funnel = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(0.65, 1.1, 0.58)),
-      hullNavyMat
+    const destFascia = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(8.24, 0.16, 3.64)),
+      slateMat
     );
-    funnel.position.set(-5.15, 3.85, 0);
-    funnel.rotation.z = 0.14;
-    funnel.castShadow = true;
-    vesselGroup.add(funnel);
+    destFascia.position.set(5.2, 3.76, -7.2);
+    destGroup.add(destFascia);
 
-    const funnelCollar = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(0.68, 0.18, 0.61)),
-      accentOrangeMat
-    );
-    funnelCollar.position.set(-5.19, 4.18, 0);
-    funnelCollar.rotation.z = 0.14;
-    vesselGroup.add(funnelCollar);
-
-    const radarMast = new THREE.Mesh(
-      trackGeo(new THREE.CylinderGeometry(0.035, 0.055, 1.25, 8)),
-      whiteSteelMat
-    );
-    radarMast.position.set(-4.15, 4.6, 0);
-    vesselGroup.add(radarMast);
-
-    const radarBar = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(0.12, 0.08, 0.85)),
-      whiteSteelMat
-    );
-    radarBar.position.set(-4.15, 5.15, 0);
-    vesselGroup.add(radarBar);
-
-    // Deck Reefer Containers (2 rows x 3 bays, 2 tiers high)
-    const bayXs = [-1.4, 0.9, 3.2];
-    const rowZs = [-0.54, 0.54];
-    bayXs.forEach((bx, bi) => {
-      rowZs.forEach((rz, ri) => {
-        // Bottom tier white reefer
-        const c1 = new THREE.Mesh(containerGeo, whiteSteelMat);
-        c1.position.set(bx, 1.8, rz);
-        c1.castShadow = true;
-        c1.receiveShadow = true;
-        vesselGroup.add(c1);
-
-        const cap1 = new THREE.Mesh(reeferCapGeo, reeferUnitMat);
-        cap1.position.set(bx + 1.04, 1.8, rz);
-        vesselGroup.add(cap1);
-
-        // Top tier: center-front bay holds the Tracked Shipment Container!
-        const isTrackedSlot = bi === 1 && ri === 1;
-        if (bi < 2 || ri === 0) {
-          const c2 = new THREE.Mesh(
-            containerGeo,
-            isTrackedSlot ? trackedContainerMat : whiteSteelMat
-          );
-          c2.position.set(bx, 2.68, rz);
-          c2.castShadow = true;
-          c2.receiveShadow = true;
-          vesselGroup.add(c2);
-
-          const cap2 = new THREE.Mesh(reeferCapGeo, reeferUnitMat);
-          cap2.position.set(bx + 1.04, 2.68, rz);
-          vesselGroup.add(cap2);
-        }
+    [-7.5, -4.8].forEach((rx, ri) => {
+      [-6.8, -8.1].forEach((rz, zi) => {
+        addReeferStack(destGroup, rx, 1.68, rz);
+        if ((ri + zi) % 2 === 0) addReeferStack(destGroup, rx, 2.53, rz);
       });
     });
 
-    // Bow mast on forecastle
-    const bowMast = new THREE.Mesh(
-      trackGeo(new THREE.CylinderGeometry(0.03, 0.045, 1.35, 8)),
+    // West Crane (x = 13.0 world) + East Crane (x = 25.0 world, actively working docked ship)
+    const destCraneWest = buildGantryCrane(slateMat);
+    destCraneWest.group.position.set(-6.5, 0, 1.2);
+    destGroup.add(destCraneWest.group);
+
+    const destCraneEast = buildGantryCrane(slateMat);
+    destCraneEast.group.position.set(5.5, 0, 1.2);
+    destGroup.add(destCraneEast.group);
+    scene.add(destGroup);
+
+    // 3. REAL MARITIME TRAFFIC: Ship ALREADY DOCKED at Destination East Berth + Waiting Queue Ships
+    // A. Vessel ALREADY BERTHED at Destination Port East Berth (x = 25.2, spans 20.6..29.8 — clear of West Berth!)
+    const dockedPortShip = buildContainerShip({
+      hullMat: hullCharcoalMat,
+      cargoMat: cargoSandMat,
+      scale: 0.92,
+    });
+    dockedPortShip.root.position.set(25.2, 0, 1.35);
+    dockedPortShip.root.rotation.y = Math.PI;
+    scene.add(dockedPortShip.root);
+
+    // B. Waiting Queue Ship #1 & #2 anchored outside Destination Port (shown only when congested!)
+    const waitingShip1 = buildContainerShip({
+      hullMat: hullTealMat,
+      cargoMat: cargoSteelBlueMat,
+      scale: 0.88,
+    });
+    waitingShip1.root.position.set(13.2, 0, 4.8);
+    waitingShip1.root.rotation.y = 0.25;
+    waitingShip1.root.visible = false;
+    scene.add(waitingShip1.root);
+
+    const waitingShip2 = buildContainerShip({
+      hullMat: hullCharcoalMat,
+      cargoMat: whiteSteelMat,
+      scale: 0.84,
+    });
+    waitingShip2.root.position.set(21.4, 0, 8.2);
+    waitingShip2.root.rotation.y = 0.5;
+    waitingShip2.root.visible = false;
+    scene.add(waitingShip2.root);
+
+    // Harbor Pilot Tugboat patrolling outside Destination Port
+    const tugGroup = new THREE.Group();
+    const tugHull = new THREE.Mesh(
+      trackGeo(createVesselHullGeometry(3.2, 1.2, 0.52)),
+      hullOxideMat
+    );
+    tugHull.castShadow = true;
+    tugGroup.add(tugHull);
+    const tugWheelhouse = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.05, 0.88, 0.88)),
       whiteSteelMat
     );
-    bowMast.position.set(5.2, 1.95, 0);
-    vesselGroup.add(bowMast);
+    tugWheelhouse.position.set(-0.28, 0.92, 0);
+    tugWheelhouse.castShadow = true;
+    tugGroup.add(tugWheelhouse);
+    const tugRoof = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.14, 0.14, 0.94)),
+      hullNavyMat
+    );
+    tugRoof.position.set(-0.28, 1.4, 0);
+    tugGroup.add(tugRoof);
+    tugGroup.position.set(10.8, 0.05, 3.6);
+    tugGroup.rotation.y = Math.PI * 0.72;
+    scene.add(tugGroup);
 
-    vesselGroup.position.set(0.5, 0, 1.35);
-    scene.add(vesselGroup);
+    // 4. OPEN-SEA APPROACH + MID-SEA DECISION GATE + BRANCHING SEA LANES
+    // The hero ship enters FROM OPEN SEA (South-West), reaches the Mid-Sea Decision Buoy at (-4.2, 7.6),
+    // and EITHER continues east to Destination Port OR turns mid-sea northward to the Backup Cold Hub!
+    const sharedApproachCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(-23.5, 0.08, 13.8),
+      new THREE.Vector3(-13.8, 0.08, 10.6),
+      new THREE.Vector3(-4.2, 0.08, 7.6),
+    ]);
+
+    const primaryFullCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(-23.5, 0.08, 13.8),
+      new THREE.Vector3(-13.8, 0.08, 10.6),
+      new THREE.Vector3(-4.2, 0.08, 7.6), // Mid-sea decision buoy
+      new THREE.Vector3(3.4, 0.08, 5.4),
+      new THREE.Vector3(8.4, 0.08, 2.2),
+      new THREE.Vector3(13.0, 0.08, 1.35), // Open West Berth at Destination Port (clear of East docked ship)
+    ]);
+
+    const midSeaDiversionCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(-23.5, 0.08, 13.8),
+      new THREE.Vector3(-13.8, 0.08, 10.6),
+      new THREE.Vector3(-4.2, 0.08, 7.6), // Mid-sea decision buoy — turns away from waiting ships HERE!
+      new THREE.Vector3(-6.4, 0.08, 1.4),
+      new THREE.Vector3(-6.2, 0.08, -5.2),
+      new THREE.Vector3(-2.6, 0.08, -7.65),
+      new THREE.Vector3(1.2, 0.08, -7.65), // Docks cleanly parallel alongside the EMPTY Cold-Hub quay
+    ]);
+
+    const primaryBranchCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(-4.2, 0.08, 7.6),
+      new THREE.Vector3(3.4, 0.08, 5.4),
+      new THREE.Vector3(8.4, 0.08, 2.2),
+      new THREE.Vector3(13.0, 0.08, 1.35),
+    ]);
+
+    const divertBranchCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(-4.2, 0.08, 7.6),
+      new THREE.Vector3(-6.4, 0.08, 1.4),
+      new THREE.Vector3(-6.2, 0.08, -5.2),
+      new THREE.Vector3(-2.6, 0.08, -7.65),
+      new THREE.Vector3(1.2, 0.08, -7.65),
+    ]);
+
+    const approachTube = new THREE.Mesh(
+      trackGeo(new THREE.TubeGeometry(sharedApproachCurve, 28, 0.14, 6, false)),
+      approachLaneMat
+    );
+    scene.add(approachTube);
+
+    const primaryBranchTube = new THREE.Mesh(
+      trackGeo(new THREE.TubeGeometry(primaryBranchCurve, 32, 0.14, 6, false)),
+      primaryLaneMat
+    );
+    scene.add(primaryBranchTube);
+
+    const divertBranchTube = new THREE.Mesh(
+      trackGeo(new THREE.TubeGeometry(divertBranchCurve, 32, 0.14, 6, false)),
+      divertLaneMat
+    );
+    scene.add(divertBranchTube);
+
+    // Mid-Sea Decision Fairway Ring & Buoy at (-4.2, 7.6) where course changes at sea
+    const decisionGroup = new THREE.Group();
+    const decisionRing = new THREE.Mesh(
+      trackGeo(new THREE.RingGeometry(1.15, 1.48, 28)),
+      decisionRingMat
+    );
+    decisionRing.rotation.x = -Math.PI / 2;
+    decisionRing.position.y = 0.09;
+    decisionGroup.add(decisionRing);
+
+    const decisionBuoyBase = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.32, 0.4, 0.34, 10)),
+      darkSteelMat
+    );
+    decisionBuoyBase.position.set(0, 0.12, 1.85);
+    decisionGroup.add(decisionBuoyBase);
+
+    const decisionBuoyMast = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.08, 0.14, 1.25, 8)),
+      whiteSteelMat
+    );
+    decisionBuoyMast.position.set(0, 0.85, 1.85);
+    decisionGroup.add(decisionBuoyMast);
+
+    const decisionBuoyTop = new THREE.Mesh(
+      trackGeo(new THREE.SphereGeometry(0.22, 10, 8)),
+      accentOrangeMat
+    );
+    decisionBuoyTop.position.set(0, 1.52, 1.85);
+    decisionGroup.add(decisionBuoyTop);
+    decisionGroup.position.set(-4.2, 0, 7.6);
+    scene.add(decisionGroup);
+
+    // Animated directional chevrons flowing along active route (InstancedMesh)
+    const waypointCount = 12;
+    const waypointGeo = trackGeo(new THREE.ConeGeometry(0.24, 0.56, 3));
+    waypointGeo.rotateX(Math.PI / 2);
+    const waypointMesh = new THREE.InstancedMesh(waypointGeo, accentOrangeMat, waypointCount);
+    waypointMesh.frustumCulled = false;
+    scene.add(waypointMesh);
+
+    // Channel Marker Buoys
+    const buoyCoords: [number, number, boolean][] = [
+      [-17.2, 13.4, true],
+      [-10.6, 8.2, false],
+      [2.6, 7.4, true],
+      [8.5, 4.6, false],
+      [-4.0, 0.2, true],
+      [1.8, -3.5, false],
+    ];
+    const buoyGroups: { g: THREE.Group; phase: number }[] = [];
+    const buoyBaseGeo = trackGeo(new THREE.CylinderGeometry(0.26, 0.32, 0.26, 10));
+    const buoyTopGeo = trackGeo(new THREE.ConeGeometry(0.16, 0.6, 8));
+    buoyCoords.forEach(([bx, bz, isRed], idx) => {
+      const bg = new THREE.Group();
+      const floatBase = new THREE.Mesh(buoyBaseGeo, darkSteelMat);
+      floatBase.position.y = 0.08;
+      bg.add(floatBase);
+      const spire = new THREE.Mesh(buoyTopGeo, isRed ? accentOrangeMat : buoyGreenMat);
+      spire.position.y = 0.46;
+      spire.castShadow = true;
+      bg.add(spire);
+      bg.position.set(bx, 0, bz);
+      scene.add(bg);
+      buoyGroups.push({ g: bg, phase: idx * 1.1 });
+    });
+
+    // 5. HERO TRACKED REEFER VESSEL (Your Monitored Cold-Chain Ship)
+    const heroShip = buildContainerShip({
+      hullMat: hullNavyMat,
+      cargoMat: whiteSteelMat,
+      isHero: true,
+      scale: 1.0,
+    });
+
+    // Stern wake rings behind hero vessel
+    const wakeGeo = trackGeo(new THREE.RingGeometry(0.45, 0.7, 16));
+    wakeGeo.rotateX(-Math.PI / 2);
+    const wakeMeshes: THREE.Mesh[] = [];
+    for (let wi = 0; wi < 4; wi++) {
+      const wMesh = new THREE.Mesh(wakeGeo, wakeMat);
+      wMesh.position.set(-5.2 - wi * 1.3, 0.05, 0);
+      wMesh.scale.setScalar(0.8 + wi * 0.35);
+      heroShip.root.add(wMesh);
+      wakeMeshes.push(wMesh);
+    }
+    scene.add(heroShip.root);
 
     if (!isSoftwareGl) {
       renderer.compile(scene, camera);
@@ -733,6 +1218,7 @@ export function PortCorridor3D({
     let disposed = false;
     let lastTime = performance.now();
     let elapsed = 0;
+    let hudSyncAccum = 0;
 
     function afterDraw(cb: () => void) {
       const gl = renderer.getContext() as WebGL2RenderingContext;
@@ -757,60 +1243,186 @@ export function PortCorridor3D({
       const dt = Math.min((now - lastTime) / 1000, 0.1);
       lastTime = now;
 
-      if (stateRef.current.isPlaying) {
-        elapsed += dt;
-        // Subtle calm harbor swell & radar spin
-        vesselGroup.position.y = Math.sin(elapsed * 1.15) * 0.045;
-        vesselGroup.rotation.z = Math.sin(elapsed * 0.85) * 0.008;
-        vesselGroup.rotation.x = Math.cos(elapsed * 0.95) * 0.006;
-        radarBar.rotation.y += dt * 1.4;
-        rippleBump.offset.x = (elapsed * 0.015) % 1;
+      if (stateRef.current.manualProgressOverride !== null) {
+        stateRef.current.voyageProgress = stateRef.current.manualProgressOverride;
+        stateRef.current.manualProgressOverride = null;
       }
 
-      // Smoothly position vessel & gantry crane for Primary Berth vs Cold-Hub Divert
-      const targetVesselX =
-        stateRef.current.isRerouted || stateRef.current.isEmergency ? -2.2 : 0.8;
-      const targetCraneX =
-        stateRef.current.isRerouted || stateRef.current.isEmergency ? -1.4 : 1.7;
-      const targetTrolleyZ =
-        stateRef.current.isRerouted || stateRef.current.isEmergency ? -0.45 : 1.45;
+      const congested = stateRef.current.portDelayHours >= 4 || stateRef.current.isRerouted;
+      const heavyQueue = stateRef.current.portDelayHours >= 7 || stateRef.current.isRerouted;
 
-      const smooth = 1 - Math.exp(-3.2 * dt);
-      vesselGroup.position.x = THREE.MathUtils.lerp(
-        vesselGroup.position.x,
-        targetVesselX,
-        smooth
-      );
-      craneGroup.position.x = THREE.MathUtils.lerp(
-        craneGroup.position.x,
-        targetCraneX,
-        smooth
-      );
-      trolleyGroup.position.z = THREE.MathUtils.lerp(
-        trolleyGroup.position.z,
-        targetTrolleyZ,
-        smooth
-      );
+      if (stateRef.current.isPlaying) {
+        elapsed += dt;
+        if (!stateRef.current.isEmergency) {
+          const rate = 0.052 * stateRef.current.speedMultiplier;
+          stateRef.current.voyageProgress = (stateRef.current.voyageProgress + dt * rate) % 1;
+        }
 
-      // Smooth tracked container tint (Sea-Slate on primary, Maritime Orange on reroute/emergency)
-      _containerTargetColor.setHex(
-        stateRef.current.isRerouted || stateRef.current.isEmergency ? 0xc84b1f : 0x2d5a6e
-      );
+        heroShip.radar.rotation.y += dt * 1.6;
+        dockedPortShip.radar.rotation.y += dt * 0.9;
+        waitingShip1.radar.rotation.y += dt * 1.1;
+        waitingShip2.radar.rotation.y += dt * 1.0;
+        rippleBump.offset.x = (elapsed * 0.015) % 1;
+
+        // Sea swell on all vessels
+        heroShip.hullAnchor.position.y = Math.sin(elapsed * 1.25) * 0.045;
+        heroShip.hullAnchor.rotation.z = Math.sin(elapsed * 0.9) * 0.009;
+        heroShip.hullAnchor.rotation.x = Math.cos(elapsed * 1.0) * 0.007;
+
+        dockedPortShip.hullAnchor.position.y = Math.sin(elapsed * 1.0 + 0.7) * 0.025;
+        waitingShip1.hullAnchor.position.y = Math.sin(elapsed * 1.3 + 1.8) * 0.045;
+        waitingShip1.hullAnchor.rotation.z = Math.sin(elapsed * 0.8 + 1.2) * 0.012;
+        waitingShip2.hullAnchor.position.y = Math.sin(elapsed * 1.2 + 3.1) * 0.048;
+        waitingShip2.hullAnchor.rotation.z = Math.cos(elapsed * 0.85 + 2.4) * 0.012;
+
+        tugGroup.position.y = 0.04 + Math.sin(elapsed * 1.45) * 0.035;
+        tugGroup.rotation.z = Math.sin(elapsed * 1.1) * 0.014;
+
+        for (let i = 0; i < buoyGroups.length; i++) {
+          const b = buoyGroups[i];
+          b.g.position.y = Math.sin(elapsed * 1.6 + b.phase) * 0.05;
+          b.g.rotation.z = Math.sin(elapsed * 1.1 + b.phase) * 0.05;
+        }
+        decisionGroup.position.y = Math.sin(elapsed * 1.4) * 0.03;
+
+        // Express Reefer Rail Shuttle runs smoothly between Cold Hub & Destination
+        trainGroup.position.x = 6.5 + Math.sin(elapsed * 0.34) * 11.5;
+
+        // Cranes animate unloading the docked port ship & standby hoists
+        destCraneEast.trolley.position.z = 1.0 + Math.sin(elapsed * 0.85) * 0.65;
+        destCraneWest.trolley.position.z = 0.9 + Math.cos(elapsed * 0.55) * 0.45;
+        coldHubCrane.trolley.position.z = 1.0 + Math.sin(elapsed * 0.7 + 1.2) * 0.5;
+        originCrane.trolley.position.z =
+          stateRef.current.isEmergency ? 1.45 : 0.7 + Math.sin(elapsed * 0.5) * 0.4;
+      }
+
+      // Show waiting anchorage ships ONLY when Destination Port is backed up;
+      // when diverting, they visibly block the Destination West approach while our ship steers to the empty Cold Hub.
+      waitingShip1.root.visible = congested;
+      waitingShip2.root.visible = heavyQueue;
+
+      if (congested) {
+        waitingShip1.root.position.set(
+          stateRef.current.isRerouted ? 13.2 : 22.8,
+          0,
+          stateRef.current.isRerouted ? 4.8 : 7.4
+        );
+        waitingShip1.root.rotation.y = 0.28 + Math.sin(elapsed * 0.3) * 0.04;
+      }
+      if (heavyQueue) {
+        waitingShip2.root.position.set(21.4, 0, 8.2);
+        waitingShip2.root.rotation.y = 0.52 + Math.cos(elapsed * 0.25) * 0.04;
+      }
+
+      // Position & orient hero vessel:
+      // - Emergency: plugged into 440V shore power at Origin Quay
+      // - Normal / Rerouted: sails in from open sea and branches AT SEA at the Decision Gate
+      const smoothShip = 1 - Math.exp(-5.0 * dt);
+      const activeCurve = stateRef.current.isRerouted ? midSeaDiversionCurve : primaryFullCurve;
+
+      if (stateRef.current.isEmergency) {
+        _shipPos.set(-19.5, 0.05, 0.8);
+        heroShip.root.position.lerp(_shipPos, smoothShip);
+        let diff = 0 - heroShip.root.rotation.y;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        heroShip.root.rotation.y += diff * smoothShip;
+        _shipTangent.set(1, 0, 0);
+      } else {
+        const u = THREE.MathUtils.clamp(stateRef.current.voyageProgress, 0.005, 0.995);
+        activeCurve.getPointAt(u, _shipPos);
+        activeCurve.getTangentAt(u, _shipTangent);
+        heroShip.root.position.lerp(_shipPos, smoothShip);
+        const targetYaw = Math.atan2(-_shipTangent.z, _shipTangent.x);
+        let angleDiff = targetYaw - heroShip.root.rotation.y;
+        while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
+        while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
+        heroShip.root.rotation.y += angleDiff * smoothShip;
+      }
+
+      // Stern wake rings
+      const moving = stateRef.current.isPlaying && !stateRef.current.isEmergency;
+      wakeMat.opacity = THREE.MathUtils.lerp(wakeMat.opacity, moving ? 0.36 : 0.0, 1 - Math.exp(-4 * dt));
+      for (let wi = 0; wi < wakeMeshes.length; wi++) {
+        const phase = (elapsed * 1.3 + wi * 0.25) % 1;
+        wakeMeshes[wi].position.x = -5.0 - phase * 4.5;
+        wakeMeshes[wi].scale.setScalar(0.72 + phase * 1.2);
+      }
+
+      // Animated directional route chevrons along active sea path
+      for (let i = 0; i < waypointCount; i++) {
+        const wu = (i / waypointCount + elapsed * 0.07) % 1;
+        activeCurve.getPointAt(wu, _markerPos);
+        activeCurve.getTangentAt(wu, _shipTangent);
+        const wyaw = Math.atan2(_shipTangent.x, _shipTangent.z);
+        _markerEuler.set(0, wyaw, 0);
+        _markerQuat.setFromEuler(_markerEuler);
+        const s = stateRef.current.isEmergency ? 0.001 : 0.72 + Math.sin(elapsed * 2.4 + i) * 0.14;
+        _markerScale.set(s, s, s);
+        _markerPos.y = 0.16;
+        _dummyMatrix.compose(_markerPos, _markerQuat, _markerScale);
+        waypointMesh.setMatrixAt(i, _dummyMatrix);
+      }
+      waypointMesh.instanceMatrix.needsUpdate = true;
+
+      // Dynamic status colors across container, lanes, and port beacons
+      const isDivertOrEmergency = stateRef.current.isRerouted || stateRef.current.isEmergency;
+      _containerTargetColor.setHex(isDivertOrEmergency ? 0xc84b1f : 0x2d5a6e);
       trackedContainerMat.color.lerp(_containerTargetColor, 1 - Math.exp(-5 * dt));
 
-      if (stateRef.current.transitionActive) {
-        const preset = CAMERA_PRESETS[stateRef.current.cameraPreset];
+      _primaryLaneTargetColor.setHex(stateRef.current.isRerouted ? 0x62737e : 0x2d5a6e);
+      primaryLaneMat.color.lerp(_primaryLaneTargetColor, 1 - Math.exp(-4 * dt));
+      primaryLaneMat.opacity = THREE.MathUtils.lerp(
+        primaryLaneMat.opacity,
+        stateRef.current.isRerouted ? 0.22 : 0.78,
+        1 - Math.exp(-4 * dt)
+      );
+
+      _divertLaneTargetColor.setHex(0xc84b1f);
+      divertLaneMat.color.lerp(_divertLaneTargetColor, 1 - Math.exp(-4 * dt));
+      divertLaneMat.opacity = THREE.MathUtils.lerp(
+        divertLaneMat.opacity,
+        stateRef.current.isRerouted ? 0.88 : 0.24,
+        1 - Math.exp(-4 * dt)
+      );
+
+      _destBeaconTargetColor.setHex(congested ? 0xc84b1f : 0x2d5a6e);
+      destStatusBeaconMat.color.lerp(_destBeaconTargetColor, 1 - Math.exp(-5 * dt));
+      destStatusBeaconMat.emissive.copy(destStatusBeaconMat.color);
+      destStatusBeaconMat.emissiveIntensity = congested ? 1.1 : 0.3;
+
+      shoreBeaconMat.color.setHex(stateRef.current.isEmergency ? 0xc84b1f : 0x2d5a6e);
+      shoreBeaconMat.emissive.setHex(stateRef.current.isEmergency ? 0xc84b1f : 0x2d5a6e);
+      shoreBeaconMat.emissiveIntensity = stateRef.current.isEmergency ? 1.15 : 0.25;
+
+      // Smooth camera transition or dynamic ship-follow chase cam
+      if (stateRef.current.cameraPreset === 'follow' && stateRef.current.transitionActive) {
+        _followOffset.set(-9.8, 7.8, 12.6);
+        _targetPos.copy(heroShip.root.position).add(_followOffset);
+        _targetLook.copy(heroShip.root.position);
+        _targetLook.y = 1.6;
+        const camFactor = 1 - Math.exp(-4.2 * dt);
+        camera.position.lerp(_targetPos, camFactor);
+        controls.target.lerp(_targetLook, camFactor);
+      } else if (stateRef.current.transitionActive && stateRef.current.cameraPreset !== 'follow') {
+        const preset = STATIC_CAMERA_PRESETS[stateRef.current.cameraPreset];
         _targetPos.set(...preset.pos);
         _targetLook.set(...preset.target);
         const camFactor = 1 - Math.exp(-4.8 * dt);
         camera.position.lerp(_targetPos, camFactor);
         controls.target.lerp(_targetLook, camFactor);
         if (
-          camera.position.distanceToSquared(_targetPos) < 0.002 &&
-          controls.target.distanceToSquared(_targetLook) < 0.002
+          camera.position.distanceToSquared(_targetPos) < 0.004 &&
+          controls.target.distanceToSquared(_targetLook) < 0.004
         ) {
           stateRef.current.transitionActive = false;
         }
+      }
+
+      hudSyncAccum += dt;
+      if (hudSyncAccum >= 0.12) {
+        hudSyncAccum = 0;
+        setVoyageProgress(stateRef.current.voyageProgress);
       }
 
       controls.update();
@@ -838,18 +1450,33 @@ export function PortCorridor3D({
       geometriesToDispose.forEach((g) => g.dispose());
       [
         waterMat,
+        coastTerrainMat,
+        mossHillMat,
         quayConcreteMat,
         quayWaterlineMat,
         warehouseMat,
         hullNavyMat,
+        hullCharcoalMat,
+        hullTealMat,
         hullOxideMat,
         whiteSteelMat,
+        cargoSandMat,
+        cargoSteelBlueMat,
         reeferUnitMat,
         craneSteelMat,
+        slateMat,
         accentOrangeMat,
         darkSteelMat,
         bridgeGlassMat,
         trackedContainerMat,
+        primaryLaneMat,
+        divertLaneMat,
+        approachLaneMat,
+        wakeMat,
+        shoreBeaconMat,
+        destStatusBeaconMat,
+        buoyGreenMat,
+        decisionRingMat,
       ].forEach((m) => m.dispose());
       rippleBump.dispose();
       concreteBump.dispose();
@@ -861,11 +1488,31 @@ export function PortCorridor3D({
     };
   }, []);
 
+  const queuedShipsCount =
+    portDelayHours >= 7 || isRerouted ? 2 : portDelayHours >= 4 ? 1 : 0;
+
+  const legPhaseLabel = isEmergency
+    ? `440V Shore-Power Hold · ${originPort.split(' ')[0]}`
+    : voyageProgress < 0.42
+      ? 'At Sea · Inbound Channel'
+      : isRerouted
+        ? voyageProgress > 0.85
+          ? `Docking Cold Hub · ${backupName.split(' ')[0]}`
+          : `Diverting at Sea → ${backupName.split(' ')[0]}`
+        : voyageProgress > 0.85
+          ? `Berthing · ${destinationPort.split(' ')[0]}`
+          : `Approaching · ${destinationPort.split(' ')[0]}`;
+
+  const handleScrub = (val: number) => {
+    stateRef.current.manualProgressOverride = val;
+    setVoyageProgress(val);
+  };
+
   return (
     <div
       data-testid="port-3d-stage"
       data-mode={isEmergency ? 'emergency' : isRerouted ? 'rerouted' : 'primary'}
-      className="relative h-full min-h-[390px] w-full overflow-hidden rounded-xl border border-[#DAD8D1] bg-[#E3E7EA]"
+      className="relative h-full min-h-[430px] w-full overflow-hidden rounded-xl border border-[#DAD8D1] bg-[#E3E7EA]"
     >
       {webglFailed ? (
         <img
@@ -877,59 +1524,100 @@ export function PortCorridor3D({
       ) : (
         <div
           ref={mountRef}
-          aria-label={`Interactive 3D harbor view for ${containerCode} on ${carrierName}`}
+          aria-label={`Interactive 3D sea corridor map showing ${carrierName} and port traffic`}
           className="absolute inset-0 cursor-grab active:cursor-grabbing"
         />
       )}
 
-      {/* Quiet top-left container readout (solid backing, zero backdrop-blur over WebGL) */}
+      {/* Top-left container & live at-sea decision phase */}
       <div className="pointer-events-none absolute top-4 left-4 rounded-md bg-[#F5F4F0]/95 px-3 py-1.5 text-xs text-[#14191E] border border-[#D8D6CE]">
         <span className="font-mono font-semibold tabular-nums">{containerCode}</span>
         <span className="mx-1.5 text-[#8A8C8E]" aria-hidden="true">·</span>
         <span>{tempBand}</span>
         <span className="mx-1.5 text-[#8A8C8E]" aria-hidden="true">·</span>
-        <span className="font-medium text-[#2D4F5E]">{berthOrBay}</span>
+        <span className={`font-medium ${isRerouted || isEmergency ? 'text-[#C84B1F]' : 'text-[#2D4F5E]'}`}>
+          {legPhaseLabel}
+        </span>
       </div>
 
-      {/* Quiet top-right route readout */}
+      {/* Top-right corridor, berth & destination anchorage queue readout */}
       <div className="pointer-events-none absolute top-4 right-4 hidden sm:block rounded-md bg-[#F5F4F0]/95 px-3 py-1.5 text-xs text-[#4C535A] border border-[#D8D6CE]">
         <span>{corridorName}</span>
+        <span className="mx-1.5 text-[#8A8C8E]" aria-hidden="true">·</span>
+        <span className={`font-medium ${queuedShipsCount > 0 ? 'text-[#C84B1F]' : 'text-[#2D4F5E]'}`}>
+          {queuedShipsCount > 0 ? `1 berthed + ${queuedShipsCount} queued` : '1 berthed · lane clear'}
+        </span>
         <span className="mx-1.5 text-[#8A8C8E]" aria-hidden="true">·</span>
         <span className="font-mono tabular-nums">{etaLabel}</span>
       </div>
 
-      {/* Unified bottom-center camera dock */}
-      <div className="absolute bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-1 rounded-lg bg-[#F5F4F0]/95 p-1 border border-[#D4D2CA] shadow-sm">
-        {(
-          [
-            { id: 'vessel', label: 'Vessel' },
-            { id: 'harbor', label: 'Harbor' },
-            { id: 'coldhub', label: 'Cold Hub' },
-          ] as const
-        ).map((view) => (
-          <button
-            key={view.id}
-            type="button"
-            onClick={() => setCameraPreset(view.id)}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-              cameraPreset === view.id
-                ? 'bg-[#14191E] text-[#F5F4F0]'
-                : 'text-[#50575E] hover:text-[#14191E]'
-            }`}
-          >
-            {view.label}
-          </button>
-        ))}
+      {/* Unified bottom-center navigation & voyage control dock */}
+      <div className="absolute bottom-3 left-1/2 -translate-x-1/2 w-[calc(100%-24px)] max-w-[620px] rounded-lg bg-[#F5F4F0]/95 p-2 border border-[#D4D2CA] shadow-sm space-y-1.5">
+        <div className="flex items-center gap-2 px-1">
+          <span className="text-[11px] font-medium text-[#50575E] whitespace-nowrap shrink-0">
+            Open Sea
+          </span>
+          <input
+            type="range"
+            min={0.02}
+            max={0.98}
+            step={0.01}
+            value={voyageProgress}
+            onChange={(e) => handleScrub(Number(e.target.value))}
+            aria-label="Vessel position from open sea through mid-sea decision gate"
+            className="h-1.5 w-full cursor-pointer accent-[#C84B1F]"
+          />
+          <span className="text-[11px] font-medium text-[#50575E] whitespace-nowrap shrink-0">
+            {isEmergency
+              ? '440V Hold'
+              : (isRerouted ? backupName : destinationPort).split(' ')[0]}
+          </span>
+        </div>
 
-        <div className="mx-1 h-4 w-px bg-[#D4D2CA]" aria-hidden="true" />
+        <div className="flex flex-wrap items-center justify-between gap-1">
+          <div className="flex items-center gap-1 overflow-x-auto">
+            {(
+              [
+                { id: 'map', label: 'Sea Map' },
+                { id: 'follow', label: 'Follow Ship' },
+                { id: 'dest', label: 'Dest Queue' },
+                { id: 'coldhub', label: 'Cold Hub' },
+                { id: 'origin', label: '440V Quay' },
+              ] as const
+            ).map((view) => (
+              <button
+                key={view.id}
+                type="button"
+                onClick={() => setCameraPreset(view.id)}
+                className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                  cameraPreset === view.id
+                    ? 'bg-[#14191E] text-[#F5F4F0]'
+                    : 'text-[#50575E] hover:text-[#14191E]'
+                }`}
+              >
+                {view.label}
+              </button>
+            ))}
+          </div>
 
-        <button
-          type="button"
-          onClick={() => setIsPlaying((prev) => !prev)}
-          className="px-3 py-1.5 text-xs font-medium rounded-md text-[#50575E] hover:text-[#14191E] transition-colors whitespace-nowrap shrink-0"
-        >
-          {isPlaying ? 'Pause' : 'Resume'}
-        </button>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => setSpeedMultiplier((prev) => (prev === 1 ? 2 : 1))}
+              className="px-2 py-1 font-mono text-[11px] font-medium tabular-nums rounded-md text-[#50575E] hover:text-[#14191E] hover:bg-[#E7E5DE] transition-colors whitespace-nowrap shrink-0"
+              aria-label="Toggle voyage speed"
+            >
+              {speedMultiplier}x
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsPlaying((prev) => !prev)}
+              className="px-2.5 py-1 text-xs font-medium rounded-md bg-[#E7E5DE] text-[#14191E] hover:bg-[#DCD9D0] transition-colors whitespace-nowrap shrink-0"
+            >
+              {isPlaying ? 'Pause' : 'Sail'}
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   );
