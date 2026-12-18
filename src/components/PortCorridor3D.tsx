@@ -48,6 +48,7 @@ const _containerTargetColor = new THREE.Color();
 const _primaryLaneTargetColor = new THREE.Color();
 const _divertLaneTargetColor = new THREE.Color();
 const _destBeaconTargetColor = new THREE.Color();
+const _projVec = new THREE.Vector3();
 
 function createRippleBumpTexture(): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
@@ -144,6 +145,8 @@ export function PortCorridor3D({
   onPresetApplied,
 }: PortCorridor3DProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
+  const divertLabelRef = useRef<HTMLDivElement | null>(null);
+  const primaryLabelRef = useRef<HTMLDivElement | null>(null);
   const [cameraPreset, setCameraPreset] = useState<HarborCameraPreset>('map');
   const [isPlaying, setIsPlaying] = useState(true);
   const [speedMultiplier, setSpeedMultiplier] = useState<1 | 2>(1);
@@ -1103,6 +1106,11 @@ export function PortCorridor3D({
     );
     scene.add(divertBranchTube);
 
+    const divertLabelAnchor = divertBranchCurve.getPointAt(0.42);
+    divertLabelAnchor.y = 0.85;
+    const primaryLabelAnchor = primaryBranchCurve.getPointAt(0.5);
+    primaryLabelAnchor.y = 0.85;
+
     // Mid-Sea Decision Fairway Ring & Buoy at (-4.2, 7.6) where course changes at sea
     const decisionGroup = new THREE.Group();
     const decisionRing = new THREE.Mesh(
@@ -1428,6 +1436,24 @@ export function PortCorridor3D({
       controls.update();
       renderer.render(scene, camera);
 
+      const projectRouteTag = (el: HTMLDivElement | null, worldAnchor: THREE.Vector3) => {
+        if (!el) return;
+        _projVec.copy(worldAnchor).project(camera);
+        const nx = (_projVec.x + 1) * 0.5;
+        const ny = (1 - _projVec.y) * 0.5;
+        const inView =
+          _projVec.z < 1 && nx > 0.08 && nx < 0.92 && ny > 0.16 && ny < 0.74;
+        if (!inView) {
+          el.style.opacity = '0';
+          return;
+        }
+        el.style.opacity = '1';
+        el.style.transform = `translate3d(${(nx * lastW).toFixed(1)}px, ${(ny * lastH).toFixed(1)}px, 0) translate(-50%, -50%)`;
+      };
+
+      projectRouteTag(divertLabelRef.current, divertLabelAnchor);
+      projectRouteTag(primaryLabelRef.current, primaryLabelAnchor);
+
       if (isSoftwareGl) {
         afterDraw(tick);
       } else {
@@ -1551,8 +1577,59 @@ export function PortCorridor3D({
         <span className="font-mono tabular-nums">{etaLabel}</span>
       </div>
 
+      {/* Projected on-map labels directly over the orange diversion lane & slate primary lane */}
+      {!webglFailed && (
+        <>
+          <div
+            ref={divertLabelRef}
+            data-testid="diversion-route-label"
+            style={{ opacity: 0 }}
+            className={`pointer-events-none absolute top-0 left-0 will-change-transform rounded-md px-2 py-1 text-[11px] font-medium whitespace-nowrap transition-opacity duration-150 ${
+              isRerouted
+                ? 'bg-[#C84B1F] text-[#FAF9F6] border border-[#A63D17] shadow-sm'
+                : 'bg-[#F5F4F0]/95 text-[#9A3815] border border-[#C84B1F]/45'
+            }`}
+          >
+            <span className="inline-block mr-1.5 h-0.5 w-2.5 align-middle rounded-full bg-current" aria-hidden="true" />
+            {isRerouted ? `Diversion active → ${backupName}` : `Diversion route → ${backupName.split(' ')[0]}`}
+          </div>
+
+          <div
+            ref={primaryLabelRef}
+            data-testid="primary-route-label"
+            style={{ opacity: 0 }}
+            className={`pointer-events-none absolute top-0 left-0 will-change-transform rounded-md px-2 py-1 text-[11px] font-medium whitespace-nowrap transition-opacity duration-150 ${
+              !isRerouted && !isEmergency
+                ? 'bg-[#F5F4F0]/95 text-[#2D4F5E] border border-[#2D4F5E]/40'
+                : 'bg-[#F5F4F0]/90 text-[#60676E] border border-[#D4D2CA]'
+            }`}
+          >
+            <span className="inline-block mr-1.5 h-0.5 w-2.5 align-middle rounded-full bg-[#2D5A6E]" aria-hidden="true" />
+            Primary route → {destinationPort.split(' ')[0]}
+          </div>
+        </>
+      )}
+
       {/* Unified bottom-center navigation & voyage control dock */}
       <div className="absolute bottom-3 left-1/2 -translate-x-1/2 w-[calc(100%-24px)] max-w-[620px] rounded-lg bg-[#F5F4F0]/95 p-2 border border-[#D4D2CA] shadow-sm space-y-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-[#50575E]">
+          <div className="flex items-center gap-3">
+            <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+              <span className="h-0.5 w-3.5 rounded-full bg-[#2D5A6E]" aria-hidden="true" />
+              <span>Primary sea lane</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+              <span className="h-0.5 w-3.5 rounded-full bg-[#C84B1F]" aria-hidden="true" />
+              <span className={isRerouted ? 'font-semibold text-[#C84B1F]' : ''}>
+                Diversion → {backupName.split(' ')[0]}
+              </span>
+            </span>
+          </div>
+          <span className="hidden sm:inline text-[#697077] whitespace-nowrap">
+            Drag to orbit
+          </span>
+        </div>
+
         <div className="flex items-center gap-2 px-1">
           <span className="text-[11px] font-medium text-[#50575E] whitespace-nowrap shrink-0">
             Open Sea
