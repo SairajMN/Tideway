@@ -1653,6 +1653,9 @@ export function PortCorridor3D({
 
         <div className="flex flex-wrap items-center justify-between gap-1">
           <div className="flex items-center gap-1 overflow-x-auto">
+            <span className="hidden sm:inline px-1 text-[11px] text-[#697077] whitespace-nowrap shrink-0">
+              Camera:
+            </span>
             {(
               [
                 { id: 'map', label: 'Sea Map' },

@@ -24,6 +24,12 @@ const QUAY_IMG = '/src/assets/images/maritime_port_terminal_1797068422013.jpg';
 const VAULT_IMG = '/src/assets/images/cold_storage_interior_1797068422231.jpg';
 const DECK_IMG = '/src/assets/images/coastal_vessel_deck_1797068423935.jpg';
 
+const SIMULATION_PRESETS = [
+  { id: 'clear', label: 'Clear lane (2h)', portDelayHours: 2, thermalHoldHours: 20 },
+  { id: 'divert', label: '9h backlog divert', portDelayHours: 9, thermalHoldHours: 20 },
+  { id: 'emergency', label: 'Critical 440V hold', portDelayHours: 10, thermalHoldHours: 6 },
+] as const;
+
 interface GuideStep {
   number: string;
   phase: string;
@@ -227,20 +233,25 @@ export default function App() {
     }
   };
 
-  const handleSimulateCongestion = () => {
-    const nextDelay = appliedQuery.portDelayHours >= 7 ? 2 : 9;
-    setPortDelayInput(String(nextDelay));
+  const applySimulationPreset = (portDelayHours: number, thermalHoldHours: number) => {
+    setPortDelayInput(String(portDelayHours));
+    setThermalHoldInput(String(thermalHoldHours));
     const nextQuery = {
       cargoId,
       corridorId,
-      portDelayHours: nextDelay,
-      thermalHoldHours: Number(thermalHoldInput) || 20,
+      portDelayHours,
+      thermalHoldHours,
     };
     setAppliedQuery(nextQuery);
     setSelectedOptionId(null);
     setManualBackupPreview(null);
     setDispatchNote(null);
     syncWithServer(nextQuery);
+  };
+
+  const handleSimulateCongestion = () => {
+    const nextDelay = appliedQuery.portDelayHours >= 7 ? 2 : 9;
+    applySimulationPreset(nextDelay, Number(thermalHoldInput) || 20);
   };
 
   const handleToggleBackup = () => {
@@ -356,6 +367,40 @@ export default function App() {
                   <p className="text-xs leading-relaxed text-[#60676E]">
                     Enter your cargo, sea route, berth delay, and remaining cooling hours to check spoilage risk and get a cold-hub or rail diversion plan.
                   </p>
+                </div>
+
+                {/* Clearly labeled simulation presets (not navigation) */}
+                <div className="space-y-1.5">
+                  <span className="block text-[11px] font-medium text-[#60676E]">
+                    Simulate scenario
+                  </span>
+                  <div
+                    role="group"
+                    aria-label="Simulation presets"
+                    className="grid grid-cols-3 gap-1.5"
+                  >
+                    {SIMULATION_PRESETS.map((preset) => {
+                      const active =
+                        appliedQuery.portDelayHours === preset.portDelayHours &&
+                        appliedQuery.thermalHoldHours === preset.thermalHoldHours;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() =>
+                            applySimulationPreset(preset.portDelayHours, preset.thermalHoldHours)
+                          }
+                          className={`rounded-md border px-2 py-1.5 text-[11px] font-medium transition-colors whitespace-nowrap truncate ${
+                            active
+                              ? 'border-[#14191E] bg-[#14191E] text-[#F5F4F0]'
+                              : 'border-[#D4D2CA] bg-[#FAF9F6] text-[#50575E] hover:border-[#14191E] hover:text-[#14191E]'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
